@@ -1,0 +1,12 @@
+# Secrets: never commit real config or keys (public repo)
+littleone.ini
+*.ini
+!littleone.example.ini
+.env
+.env.*
+!.env.example
+*token*
+*secret*
+*credentials*
+__pycache__/
+*.pyc

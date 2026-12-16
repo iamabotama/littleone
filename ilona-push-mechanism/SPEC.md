@@ -19,18 +19,16 @@ There is no inbound webhook or push API into Muse. Nothing external can start a 
 2. **Hooks (the doorbell).** A hook is a small script on Muse's side that checks a condition on a short loop and wakes an agent only when the condition is true. The check itself is not a Muse session and costs almost nothing. A hook can poll the collector's urgent queue about once a minute and wake Muse the moment an item lands.
 3. **Scheduled jobs (the backstop).** Ordinary polling, kept at a slow cadence as a catch-all.
 
-## Mailbox setup (step zero)
+## Mailbox setup (step zero, DONE 2026-12-16)
 
-Muse's mailbox does not exist yet. Proposed address, checked available on 2026-12-16:
+Muse's mailbox exists. Kevin chose the address on 2026-12-16:
 
-- **ilona-vftech@muse.ai** (handle `ilona-vftech`)
+- **ilomilo@muse.ai** (handle `ilomilo`)
 - Display name: "Ilona, on behalf of Kevin"
-
-Creating it needs Kevin's approval of that exact address. Until the mailbox exists, nothing in this spec can be tested end to end.
 
 ## How to send mail to Muse (for the collector's builder)
 
-- Send ordinary SMTP email **to ilona-vftech@muse.ai**. No special account or API is needed on the sending side; any service that can send email can deliver a digest.
+- Send ordinary SMTP email **to ilomilo@muse.ai**. No special account or API is needed on the sending side; any service that can send email can deliver a digest.
 - Use these subject conventions so digests are recognized and routed:
   - Urgent: `[ILONA-PUSH][URGENT] <one-line summary>`
   - Routine batch: `[ILONA-PUSH][BATCH] <n> items, <window start> to <window end>`
@@ -77,7 +75,7 @@ Agent wake-ups for watching drop from hundreds per day to roughly: digest-trigge
 
 ## Build phases
 
-0. Kevin approves the mailbox address; Muse creates ilona-vftech@muse.ai.
+0. Mailbox: DONE 2026-12-16. Kevin approved the address and Muse created ilomilo@muse.ai.
 1. Collector v1: Slack Events API ingest, dedupe, two queues, digest emails in the format above. Run in parallel with the existing watches; compare against them daily.
 2. Add the hook doorbell for the urgent queue; verify urgent latency end to end.
 3. Add Gmail and Outlook ingest.

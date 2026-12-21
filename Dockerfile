@@ -11,6 +11,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY littlebot.py .
+COPY relay ./relay
 
 # Unbuffered so print() lines show up in Railway's log view right away
 ENV PYTHONUNBUFFERED=1

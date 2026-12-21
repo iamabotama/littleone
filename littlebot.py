@@ -1,7 +1,7 @@
 import discord
 from openai import AsyncOpenAI
-import configparser
 import asyncio
+import logging
 import re
 import signal
 import sys
@@ -10,30 +10,14 @@ import datetime
 from pytz import timezone, utc
 from PIL import Image, ImageDraw, ImageFont
 from discord.ext import commands
-import os
 
-# Load config
-config = configparser.ConfigParser()
-config.read("littleone.ini")
+import relay
+from relay.config import setting
 
-
-
-def setting(env_name, section, *keys, default=None):
-    """Environment variable first (Railway), then littleone.ini (local PC)."""
-    value = os.environ.get(env_name, "").strip()
-    if value:
-        return value
-    for key in keys:
-        value = config.get(section, key, fallback="").strip()
-        if value:
-            return value
-    if default is not None:
-        return default
-    sys.exit(
-        f"Missing config: set the {env_name} environment variable, "
-        f"or [{section}] {keys[0]} in littleone.ini"
-    )
-
+# Railway shows stdout in its log view, so everything goes there.
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
 
 DISCORD_TOKEN = setting("DISCORD_BOT_TOKEN", "discord", "bot_token", "token")
 CHANNEL_ID = int(setting("DISCORD_CHANNEL_ID", "discord", "channel_id"))
@@ -85,6 +69,11 @@ PHASES = [
 ]
 
 LAST_DISPLAY_FILE = "last_timeline_display.txt"
+LAST_DISPLAY_KEY = "last_timeline_display"
+
+# Set once the relay is up; None means the bot is running as translator
+# and timeline only.
+relay_runtime = None
 
 
 # Graceful shutdown
@@ -286,50 +275,86 @@ def generate_timeline_image(language="en", filename="timeline.png", now=None):
     img.resize((W, H), Image.LANCZOS).save(filename)
 
 
-# Auto-display check
-def should_auto_display():
-    tz_pst = timezone("US/Pacific")
-    now = datetime.datetime.now(utc).astimezone(tz_pst)
+# Auto-display check. The timestamp lives in the relay's database when
+# there is one, because Railway's filesystem is wiped on every deploy.
+async def _read_last_display():
+    if relay_runtime is not None:
+        return await relay_runtime.state_get(LAST_DISPLAY_KEY)
     try:
         with open(LAST_DISPLAY_FILE, "r") as f:
-            last_time_str = f.read().strip()
-            last_time = datetime.datetime.fromisoformat(last_time_str).astimezone(tz_pst)
-            print(f"📁 Last timeline shown at PST: {last_time.isoformat()}")
-    except Exception as e:
-        print(f"⚠️ No valid display file found or unreadable: {e}")
-        return True
-
-    delta = now - last_time
-    print(f"⏳ Time since last timeline: {delta.total_seconds() / 3600:.2f} hours")
-    return delta.total_seconds() > 8 * 3600
+            return f.read().strip()
+    except OSError:
+        return None
 
 
-def update_last_display():
-    now = datetime.datetime.now(utc).astimezone(timezone("US/Pacific"))
+async def _write_last_display(value):
+    if relay_runtime is not None:
+        await relay_runtime.state_set(LAST_DISPLAY_KEY, value)
+        return
     with open(LAST_DISPLAY_FILE, "w") as f:
-        f.write(now.isoformat())
+        f.write(value)
+
+
+async def should_auto_display():
+    tz_pst = timezone("US/Pacific")
+    now = datetime.datetime.now(utc).astimezone(tz_pst)
+    raw = await _read_last_display()
+    if not raw:
+        logging.info("No record of a previous timeline; showing one")
+        return True
+    try:
+        last_time = datetime.datetime.fromisoformat(raw).astimezone(tz_pst)
+    except ValueError:
+        return True
+    hours = (now - last_time).total_seconds() / 3600
+    logging.info("Last timeline was %.2f hours ago", hours)
+    return hours > 8
+
+
+async def update_last_display():
+    now = datetime.datetime.now(utc).astimezone(timezone("US/Pacific"))
+    await _write_last_display(now.isoformat())
 
 
 # Bot events
 @bot.event
+async def setup_hook():
+    """Start the relay alongside the bot. A relay that cannot start is
+    logged and skipped: the translator and timeline keep working."""
+    global relay_runtime
+    try:
+        relay_runtime = await relay.start(bot, default_channel_id=CHANNEL_ID)
+    except Exception as e:
+        logging.error("Relay did not start, carrying on without it: %s", e)
+        relay_runtime = None
+
+
+@bot.event
 async def on_message(message):
-    if message.author.bot or message.channel.id != CHANNEL_ID:
+    if message.author.bot:
+        return
+
+    # A question for Ilona is not also a message to translate.
+    if relay_runtime is not None and await relay_runtime.handle_message(message):
+        return
+
+    if message.channel.id != CHANNEL_ID:
         return
 
     tz_us = timezone("US/Pacific")
     now_us = datetime.datetime.now(utc).astimezone(tz_us)
-    if should_auto_display() and (23 <= now_us.hour or now_us.hour < 9):
+    if await should_auto_display() and (23 <= now_us.hour or now_us.hour < 9):
         generate_timeline_image(language="uk")
-        update_last_display()
+        await update_last_display()
         await message.channel.send("🕰️ Час нашого світу", file=discord.File("timeline.png", filename="timeline.png"))
 
-    print(f"📨 Received: '{message.content}' from {message.author}")
+    logging.info("Received %r from %s", message.content, message.author)
     content = message.content.strip().lower()
 
     if content == "time" or content == "час":
         is_ukrainian = content == "час"
         generate_timeline_image(language="uk" if is_ukrainian else "en")
-        update_last_display()
+        await update_last_display()
         file = discord.File("timeline.png", filename="timeline.png")
         await message.channel.send(
             "🕰️ Час нашого світу" if is_ukrainian else "🕰️ Time Across Our Worlds",

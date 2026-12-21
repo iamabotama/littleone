@@ -19,11 +19,30 @@ import os
 config = configparser.ConfigParser()
 config.read("littleone.ini")
 
-DISCORD_TOKEN = config["discord"]["token"]
-CHANNEL_ID = int(config["discord"]["channel_id"])
-OPENAI_API_KEY = config["openai"]["api_key"]
-# Model is configurable so the next deprecation is an .ini edit, not a code change
-OPENAI_MODEL = config["openai"].get("model", "gpt-5.4-mini")
+
+
+def setting(env_name, section, *keys, default=None):
+    """Environment variable first (Railway), then littleone.ini (local PC)."""
+    value = os.environ.get(env_name, "").strip()
+    if value:
+        return value
+    for key in keys:
+        value = config.get(section, key, fallback="").strip()
+        if value:
+            return value
+    if default is not None:
+        return default
+    sys.exit(
+        f"Missing config: set the {env_name} environment variable, "
+        f"or [{section}] {keys[0]} in littleone.ini"
+    )
+
+
+DISCORD_TOKEN = setting("DISCORD_BOT_TOKEN", "discord", "bot_token", "token")
+CHANNEL_ID = int(setting("DISCORD_CHANNEL_ID", "discord", "channel_id"))
+OPENAI_API_KEY = setting("OPENAI_API_KEY", "openai", "api_key")
+# Model is configurable so the next deprecation is a config edit, not a code change
+OPENAI_MODEL = setting("OPENAI_MODEL", "openai", "model", default="gpt-5.4-mini")
 
 # OpenAI client (v1.x / v2.x SDK)
 client = AsyncOpenAI(api_key=OPENAI_API_KEY)
@@ -426,7 +445,8 @@ async def on_message(message):
 
 
 # Run bot
-try:
-    bot.run(DISCORD_TOKEN)
-except KeyboardInterrupt:
-    handle_exit()
+if __name__ == "__main__":
+    try:
+        bot.run(DISCORD_TOKEN)
+    except KeyboardInterrupt:
+        handle_exit()

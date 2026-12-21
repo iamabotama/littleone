@@ -1,0 +1,362 @@
+"""End-to-end checks for the relay, against a real Postgres.
+
+Discord and the email provider are stood in for; everything else is the
+real thing: the real schema, the real HTTP API over a real socket, and
+the real delivery loop.
+
+    createdb relaytest
+    DATABASE_URL=postgresql://localhost/relaytest python tests/test_relay.py
+
+Exits non-zero on the first failure.
+"""
+
+import asyncio
+import os
+import socket
+import sys
+import uuid
+
+import aiohttp
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from relay import db  # noqa: E402
+from relay.bridge import Relay, _chunks  # noqa: E402
+from relay.config import MailConfig, RelayConfig  # noqa: E402
+
+MUSE_TOKEN = "test-muse-token"
+checks = []
+
+
+def check(name, condition, detail=""):
+    checks.append((name, bool(condition), detail))
+    print(f"{'PASS' if condition else 'FAIL'}  {name}{'  ' + str(detail) if detail and not condition else ''}")
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+# --- Discord stand-ins -----------------------------------------------------
+
+
+class FakeChannel:
+    def __init__(self, channel_id):
+        self.id = channel_id
+        self.sent = []
+
+    async def send(self, content=None, reference=None, mention_author=None, file=None):
+        self.sent.append({"content": content, "reference": reference})
+        return FakeMessage("", None, self, message_id=uuid.uuid4().int % 10**18)
+
+
+class FakeAuthor:
+    def __init__(self, author_id, name="Tester", bot=False):
+        self.id = author_id
+        self.display_name = name
+        self.bot = bot
+
+    def __str__(self):
+        return self.display_name
+
+
+class FakeGuild:
+    id = 999
+
+
+class FakeMessage:
+    def __init__(self, content, author, channel, mentions=(), role_mentions=(),
+                 message_id=12345):
+        self.content = content
+        self.author = author
+        self.channel = channel
+        self.mentions = list(mentions)
+        self.role_mentions = list(role_mentions)
+        self.id = message_id
+        self.guild = FakeGuild()
+        self.jump_url = f"https://discord.com/channels/999/{channel.id}/{message_id}"
+        self.replies = []
+        self.reactions = []
+
+    async def reply(self, content, mention_author=None):
+        self.replies.append(content)
+
+    async def add_reaction(self, emoji):
+        self.reactions.append(emoji)
+
+
+class FakeRole:
+    def __init__(self, role_id, name):
+        self.id = role_id
+        self.name = name
+
+
+class FakeBot:
+    def __init__(self, channel):
+        self.user = FakeAuthor(777, "Little One", bot=True)
+        self._channel = channel
+
+    async def wait_until_ready(self):
+        return
+
+    def get_channel(self, channel_id):
+        return self._channel if channel_id == self._channel.id else None
+
+    async def fetch_channel(self, channel_id):
+        return self.get_channel(channel_id)
+
+
+# --- the run ---------------------------------------------------------------
+
+
+async def main():
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        sys.exit("Set DATABASE_URL to a scratch database")
+
+    port = free_port()
+    channel = FakeChannel(4242)
+    bot = FakeBot(channel)
+    cfg = RelayConfig(
+        database_url=database_url,
+        muse_token=MUSE_TOKEN,
+        public_url=f"http://127.0.0.1:{port}",
+        muse_email="ilomilo@muse.ai",
+        mail=MailConfig(provider="none", sender="littleone@example.com"),
+        port=port,
+        channel_id=channel.id,
+        role_name="ilona",
+    )
+
+    relay = Relay(bot, cfg)
+    await relay.start()
+    # Start from a clean table so repeated runs do not trip the daily cap.
+    async with relay.pool.acquire() as conn:
+        await conn.execute("TRUNCATE messages, bot_state")
+
+    base = cfg.public_url
+    auth = {"Authorization": f"Bearer {MUSE_TOKEN}"}
+
+    try:
+        async with aiohttp.ClientSession() as http:
+            # 1. Health is open; everything else needs a token.
+            async with http.get(f"{base}/health") as r:
+                check("health is unauthenticated", r.status == 200, r.status)
+            async with http.get(f"{base}/messages") as r:
+                check("no token is rejected", r.status == 401, r.status)
+            async with http.get(
+                f"{base}/messages", headers={"Authorization": "Bearer wrong"}
+            ) as r:
+                check("wrong token is rejected", r.status == 401, r.status)
+
+            # 2. A mention of the bot is a question; it is not translated.
+            asked = FakeMessage(
+                f"<@{bot.user.id}> what time does the standup start?",
+                FakeAuthor(1001), channel, mentions=[bot.user],
+            )
+            check("bot mention is handled", await relay.handle_message(asked))
+            check("asker gets a receipt", asked.reactions == ["📨"], asked.reactions)
+
+            # A role named Ilona works the same way.
+            by_role = FakeMessage(
+                "<@&555> and what about Friday?", FakeAuthor(1001), channel,
+                role_mentions=[FakeRole(555, "Ilona")], message_id=12346,
+            )
+            check("role mention is handled", await relay.handle_message(by_role))
+
+            # An ordinary message is left alone for the translator.
+            plain = FakeMessage("добрий ранок", FakeAuthor(1002), channel,
+                                message_id=12347)
+            check("plain message is not a question",
+                  not await relay.handle_message(plain))
+
+            # A mention with nothing else gets a nudge, not a stored question.
+            empty = FakeMessage(f"<@{bot.user.id}>", FakeAuthor(1003), channel,
+                                mentions=[bot.user], message_id=12348)
+            await relay.handle_message(empty)
+            check("empty question is nudged", len(empty.replies) == 1, empty.replies)
+
+            async with relay.pool.acquire() as conn:
+                stored = await conn.fetch(
+                    "SELECT * FROM messages WHERE in_reply_to IS NULL ORDER BY created_at"
+                )
+            check("two questions stored", len(stored) == 2, len(stored))
+            question = stored[0]
+            check("mention stripped from the body",
+                  question["body"] == "what time does the standup start?",
+                  question["body"])
+            check("doorbell marked sent",
+                  question["state"] == "sent" and question["doorbell_count"] == 1,
+                  dict(state=question["state"], n=question["doorbell_count"]))
+
+            # 3. The doorbell carries no question text and no token.
+            from relay.mail import build_doorbell
+            subject, body = build_doorbell(cfg, question)
+            check("subject carries no question text",
+                  "standup" not in subject, subject)
+            check("body carries no question text", "standup" not in body)
+            check("body carries no token", MUSE_TOKEN not in body)
+            check("body points at the fetch URL", str(question["id"]) in body)
+
+            qid, tid = question["id"], question["thread_id"]
+
+            # 4. Muse fetches the question, and only her own.
+            async with http.get(f"{base}/messages/{qid}", headers=auth) as r:
+                payload = await r.json()
+                check("muse can fetch the question", r.status == 200, r.status)
+                check("fetched body matches",
+                      payload.get("body") == "what time does the standup start?")
+            async with http.get(f"{base}/messages/{uuid.uuid4()}", headers=auth) as r:
+                check("unknown id is 404", r.status == 404, r.status)
+
+            # 5. Oversize bodies are refused.
+            async with http.post(
+                f"{base}/threads/{tid}/replies", headers=auth,
+                json={"body": "x" * (32 * 1024 + 1), "in_reply_to": str(qid)},
+            ) as r:
+                check("oversize reply is refused", r.status == 413, r.status)
+
+            # 6. The answer goes back, once.
+            answer = "Standup is at 9:15 your time.\n\n" + ("detail. " * 400)
+            async with http.post(
+                f"{base}/threads/{tid}/replies", headers=auth,
+                json={"body": answer, "in_reply_to": str(qid)},
+            ) as r:
+                first = await r.json()
+                check("reply accepted", r.status == 201 and first["created"], r.status)
+            async with http.post(
+                f"{base}/threads/{tid}/replies", headers=auth,
+                json={"body": "a different answer", "in_reply_to": str(qid)},
+            ) as r:
+                second = await r.json()
+                check("retry does not double-post",
+                      r.status == 200 and not second["created"]
+                      and second["reply"]["id"] == first["reply"]["id"])
+
+            # 7. The delivery loop posts it, in order, and marks it delivered.
+            for _ in range(40):
+                await asyncio.sleep(0.1)
+                if channel.sent:
+                    break
+            await asyncio.sleep(0.5)
+            check("answer posted to the channel", len(channel.sent) >= 1,
+                  len(channel.sent))
+            if channel.sent:
+                check("answer is attributed to Ilona",
+                      channel.sent[0]["content"].startswith("**Ilona**\n"),
+                      channel.sent[0]["content"][:30])
+                check("long answer is split",
+                      len(channel.sent) > 1 and
+                      all(len(m["content"]) <= 2000 for m in channel.sent),
+                      [len(m["content"]) for m in channel.sent])
+                check("answer replies to the question",
+                      channel.sent[0]["reference"] is not None)
+
+            async with relay.pool.acquire() as conn:
+                reply_state = await conn.fetchval(
+                    "SELECT state FROM messages WHERE in_reply_to = $1", qid
+                )
+                question_state = await conn.fetchval(
+                    "SELECT state FROM messages WHERE id = $1", qid
+                )
+            check("reply marked delivered", reply_state == "delivered", reply_state)
+            check("question marked answered", question_state == "answered",
+                  question_state)
+
+            # Delivering twice is impossible: the claim is already gone.
+            before = len(channel.sent)
+            await relay._deliver_pending()
+            check("a second sweep posts nothing", len(channel.sent) == before)
+
+            # A crash mid-delivery leaves a stale claim. The sweep must pick
+            # it up again, so a crash repeats an answer rather than losing one.
+            async with relay.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE messages
+                       SET state = 'delivering',
+                           delivery_started_at = now() - interval '10 minutes'
+                     WHERE in_reply_to = $1
+                    """,
+                    qid,
+                )
+            await relay._deliver_pending()
+            check("a stale claim is retried", len(channel.sent) > before,
+                  (before, len(channel.sent)))
+            async with relay.pool.acquire() as conn:
+                check("retried reply ends delivered",
+                      await conn.fetchval(
+                          "SELECT state FROM messages WHERE in_reply_to = $1", qid
+                      ) == "delivered")
+
+            # A fresh claim is left alone, so two sweeps cannot race.
+            async with relay.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE messages SET state = 'delivering',
+                                        delivery_started_at = now()
+                     WHERE in_reply_to = $1
+                    """,
+                    qid,
+                )
+            check("a fresh claim is not stolen",
+                  not await db.claim_replies(relay.pool, "discord-bot"))
+            async with relay.pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE messages SET state = 'delivered' WHERE in_reply_to = $1", qid
+                )
+
+            # 8. Ack is idempotent.
+            for _ in range(2):
+                async with http.post(f"{base}/messages/{qid}/ack", headers=auth) as r:
+                    check("ack succeeds", r.status == 200, r.status)
+
+            # 9. Rate limit: the sixth question in the window is refused.
+            noisy = FakeAuthor(2002, "Noisy")
+            refused = None
+            for i in range(6):
+                m = FakeMessage(f"<@{bot.user.id}> question {i}", noisy, channel,
+                                mentions=[bot.user], message_id=20000 + i)
+                await relay.handle_message(m)
+                refused = m
+            check("sixth question is rate limited",
+                  refused.replies and "moment" in refused.replies[0],
+                  refused.replies)
+
+            # 10. Backstops: a doorbell is rung again, and a quiet question
+            #     is reported in the channel.
+            async with relay.pool.acquire() as conn:
+                old = await conn.fetchrow(
+                    """
+                    UPDATE messages SET emailed_at = now() - interval '20 minutes',
+                                        created_at = now() - interval '90 minutes'
+                     WHERE id = $1 RETURNING *
+                    """,
+                    stored[1]["id"],
+                )
+            check("a stale doorbell is found",
+                  [r["id"] for r in await db.doorbells_to_resend(relay.pool)]
+                  == [old["id"]])
+            quiet = await db.questions_gone_quiet(relay.pool)
+            check("a quiet question is found once",
+                  len(quiet) == 1 and not await db.questions_gone_quiet(relay.pool))
+
+            # 11. Chunking never exceeds the limit.
+            check("chunker respects the limit",
+                  all(len(c) <= 1900 for c in _chunks("word " * 5000)))
+            check("short text is one chunk", _chunks("hello") == ["hello"])
+
+    finally:
+        await relay.close()
+
+    failed = [name for name, ok, _ in checks if not ok]
+    print(f"\n{len(checks) - len(failed)}/{len(checks)} checks passed")
+    if failed:
+        print("failed: " + ", ".join(failed))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -8,10 +8,7 @@ import sys
 import emoji
 import datetime
 from pytz import timezone, utc
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from astral import LocationInfo
-from astral.sun import elevation
-from babel.dates import format_datetime
+from PIL import Image, ImageDraw, ImageFont
 from discord.ext import commands
 import os
 
@@ -52,23 +49,40 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Palette
-BG_TOP = (10, 12, 24)
-BG_BOTTOM = (24, 28, 48)
-CARD_FILL = (26, 30, 48)
-CARD_BORDER = (60, 70, 102)
-TEXT_BRIGHT = (245, 245, 250)
-TEXT_DIM = (145, 155, 180)
-TEXT_LABEL = (185, 192, 215)
+# Timeline look: one card, one 24-hour strip, a marker per city
+BG_TOP = (5, 10, 32)
+BG_BOTTOM = (9, 17, 46)
+CARD_FILL = (12, 22, 54)
+CARD_BORDER = (38, 52, 94)
+TEXT_BRIGHT = (246, 247, 251)
+TEXT_DIM = (150, 160, 190)
+MARKER_FILL = (9, 15, 44)
+MARKER_US = (250, 250, 252)
+MARKER_UA = (245, 186, 52)
 
-# Phase colors for smooth gradient
-NIGHT = (28, 38, 82)
-DAWN = (240, 145, 95)
-DAY = (255, 205, 80)
-DUSK = (215, 85, 75)
+# Colour of the strip by local hour of day: night, dawn, day, dusk, night
+DAY_GRADIENT = [
+    (0.0, (12, 22, 72)),
+    (4.0, (38, 50, 118)),
+    (6.0, (84, 74, 150)),
+    (7.5, (190, 96, 84)),
+    (9.0, (240, 122, 42)),
+    (12.5, (255, 222, 40)),
+    (15.5, (240, 128, 44)),
+    (17.0, (196, 88, 78)),
+    (18.0, (124, 62, 112)),
+    (20.0, (56, 42, 104)),
+    (22.0, (20, 28, 82)),
+    (24.0, (12, 22, 72)),
+]
 
-NOW_FILL = (250, 250, 252)
-NOW_TEXT = (32, 36, 52)
+PHASES = [
+    (0, "Night", "Ніч"),
+    (6, "Dawn", "Світанок"),
+    (12, "Day", "День"),
+    (18, "Dusk", "Сутінки"),
+    (24, "Night", "Ніч"),
+]
 
 LAST_DISPLAY_FILE = "last_timeline_display.txt"
 
@@ -156,226 +170,120 @@ def _lerp(c1, c2, t):
     return tuple(int(c1[i] * (1 - t) + c2[i] * t) for i in range(3))
 
 
-def _smooth_color(city, dt_local):
-    """Sun-altitude driven color. Smoothly transitions night → twilight → day."""
-    try:
-        alt = elevation(city.observer, dt_local)
-    except Exception:
-        alt = 0
-    # Dawn vs dusk based on whether sun is rising
-    later = dt_local + datetime.timedelta(minutes=30)
-    try:
-        alt_later = elevation(city.observer, later)
-    except Exception:
-        alt_later = alt
-    twilight = DAWN if alt_later > alt else DUSK
-
-    if alt < -12:
-        return NIGHT
-    if alt < 0:
-        return _lerp(NIGHT, twilight, (alt + 12) / 12)
-    if alt < 18:
-        return _lerp(twilight, DAY, alt / 18)
-    return DAY
+def _day_color(hour):
+    """Strip colour for a local hour of day, 0 to 24."""
+    for (h0, c0), (h1, c1) in zip(DAY_GRADIENT, DAY_GRADIENT[1:]):
+        if hour <= h1:
+            return _lerp(c0, c1, (hour - h0) / (h1 - h0))
+    return DAY_GRADIENT[-1][1]
 
 
-def _render_gradient_strip(city, tz, strip_w, strip_h, start_utc, num_hours, radius):
-    """Smooth horizontal gradient, pill-shaped, returned as RGBA image."""
-    gradient = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
-    g_draw = ImageDraw.Draw(gradient)
-    total_seconds = num_hours * 3600
-    samples = num_hours * 10  # 6-minute sampling, interpolated between
-    sample_colors = []
-    for i in range(samples + 1):
-        utc_at = start_utc + datetime.timedelta(seconds=i / samples * total_seconds)
-        local_at = utc_at.astimezone(tz)
-        sample_colors.append(_smooth_color(city, local_at))
-    for x in range(strip_w):
-        s_pos = x / strip_w * samples
-        s_low = int(s_pos)
-        s_high = min(s_low + 1, samples)
-        t = s_pos - s_low
-        c = _lerp(sample_colors[s_low], sample_colors[s_high], t)
-        g_draw.line([(x, 0), (x, strip_h)], fill=c + (255,))
-    # Pill mask
-    mask = Image.new("L", (strip_w, strip_h), 0)
-    m_draw = ImageDraw.Draw(mask)
-    m_draw.rounded_rectangle([0, 0, strip_w - 1, strip_h - 1], radius=radius, fill=255)
-    out = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
-    out.paste(gradient, (0, 0), mask)
-    return out
+def generate_timeline_image(language="en", filename="timeline.png", now=None):
+    """One 24-hour strip with a marker for Pacific time and one for Kyiv.
 
+    Drawn at 2x and scaled down so edges come out smooth.
+    `now` (an aware datetime) is for testing; it defaults to the current time.
+    """
+    S = 2  # supersampling factor
+    W, H = 1600, 720
 
-def generate_timeline_image(language="en", filename="timeline.png"):
-    NUM_HOURS = 25
-    NOW_COL = 12  # 12 hours back, current, 12 hours forward
+    CARD_X0, CARD_Y0, CARD_X1, CARD_Y1 = 50, 50, W - 50, H - 50
+    STRIP_X0, STRIP_X1 = 130, W - 130
+    STRIP_Y0, STRIP_H = 430, 48
+    STRIP_W = STRIP_X1 - STRIP_X0
+    LABEL_PAD = 40  # keeps the big labels inside the card
 
-    IMG_W = 1300
-    IMG_H = 580
+    actual_now = now or datetime.datetime.now(utc)
+    now_us = actual_now.astimezone(timezone("US/Pacific"))
+    now_ua = actual_now.astimezone(timezone("Europe/Kyiv"))
 
-    CARD_MARGIN_X = 60
-    CARD_W = IMG_W - 2 * CARD_MARGIN_X
-    CARD_H = 220
-    CARD_Y_US = 50
-    CARD_GAP = 30
-    CARD_Y_UA = CARD_Y_US + CARD_H + CARD_GAP
-    CARD_RADIUS = 22
+    def px(v):
+        return int(round(v * S))
 
-    STRIP_PADDING_X = 60
-    STRIP_HEIGHT = 30
-    STRIP_Y_OFFSET = 110
-    STRIP_W = CARD_W - 2 * STRIP_PADDING_X
-    STRIP_RADIUS = STRIP_HEIGHT // 2
+    # Background
+    img = Image.new("RGB", (W * S, H * S), BG_TOP)
+    draw = ImageDraw.Draw(img)
+    for y in range(H * S):
+        draw.line([(0, y), (W * S, y)], fill=_lerp(BG_TOP, BG_BOTTOM, y / (H * S)))
 
-    NOW_PILL_W = 54
-    NOW_PILL_H = 110
-    NOW_PILL_RADIUS = NOW_PILL_W // 2
+    # Card
+    draw.rounded_rectangle(
+        [px(CARD_X0), px(CARD_Y0), px(CARD_X1), px(CARD_Y1)],
+        radius=px(36), fill=CARD_FILL, outline=CARD_BORDER, width=px(1.5),
+    )
 
-    city_us = LocationInfo("San Francisco", "USA", "US/Pacific", 37.7749, -122.4194)
-    city_ua = LocationInfo("Kyiv", "Ukraine", "Europe/Kyiv", 50.4501, 30.5234)
-    tz_us = timezone("US/Pacific")
-    tz_ua = timezone("Europe/Kyiv")
+    # Day strip: gradient clipped to a pill
+    strip = Image.new("RGB", (px(STRIP_W), px(STRIP_H)))
+    s_draw = ImageDraw.Draw(strip)
+    for x in range(px(STRIP_W)):
+        s_draw.line([(x, 0), (x, px(STRIP_H))], fill=_day_color(24 * x / px(STRIP_W)))
+    mask = Image.new("L", strip.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, strip.size[0] - 1, strip.size[1] - 1], radius=px(STRIP_H / 2), fill=255
+    )
+    img.paste(strip, (px(STRIP_X0), px(STRIP_Y0)), mask)
 
-    actual_now_utc = datetime.datetime.now(utc)
-    now_utc = actual_now_utc.replace(minute=0, second=0, microsecond=0)
-    start_utc = now_utc - datetime.timedelta(hours=NOW_COL)
-    now_us = actual_now_utc.astimezone(tz_us)
-    now_ua = actual_now_utc.astimezone(tz_ua)
+    f_name = _load_font(px(46))
+    f_time = _load_font(px(112), bold=True)
+    f_small = _load_font(px(23))
 
-    # Background gradient
-    img = Image.new("RGB", (IMG_W, IMG_H), BG_TOP)
-    base_draw = ImageDraw.Draw(img)
-    for y in range(IMG_H):
-        t = y / IMG_H
-        r = int(BG_TOP[0] * (1 - t) + BG_BOTTOM[0] * t)
-        g = int(BG_TOP[1] * (1 - t) + BG_BOTTOM[1] * t)
-        b = int(BG_TOP[2] * (1 - t) + BG_BOTTOM[2] * t)
-        base_draw.line([(0, y), (IMG_W, y)], fill=(r, g, b))
+    def text_w(text, font):
+        box = font.getbbox(text)
+        return (box[2] - box[0]) / S
 
-    img = img.convert("RGBA")
-    draw = ImageDraw.Draw(img, "RGBA")
+    def draw_centered(text, cx, y, font, fill):
+        draw.text((px(cx), px(y)), text, font=font, fill=fill, anchor="ma")
 
-    f_title = _load_font(22, bold=True)
-    f_hour = _load_font(13, bold=True)
-    f_now_label = _load_font(11, bold=True)
-    f_now_hour = _load_font(15, bold=True)
-    f_date = _load_font(11)
+    def x_for(local):
+        hours = local.hour + local.minute / 60 + local.second / 3600
+        return STRIP_X0 + STRIP_W * hours / 24
 
-    def draw_card(card_y, city, tz, label_en, label_uk, now_local):
-        # Card
-        draw.rounded_rectangle(
-            [CARD_MARGIN_X, card_y, CARD_MARGIN_X + CARD_W, card_y + CARD_H],
-            radius=CARD_RADIUS,
-            fill=CARD_FILL,
-            outline=CARD_BORDER,
-            width=1,
+    # Phase ticks under the strip
+    tick_y = STRIP_Y0 + STRIP_H + 14
+    taken = []  # horizontal spans already used on the label row
+    for hour, name_en, name_uk in PHASES:
+        x = STRIP_X0 + STRIP_W * hour / 24
+        draw.line([(px(x), px(tick_y)), (px(x), px(tick_y + 12))], fill=TEXT_DIM, width=px(2))
+        name = name_uk if language == "uk" else name_en
+        clock = f"{hour:02d}:00"
+        draw_centered(name, x, tick_y + 26, f_small, TEXT_DIM)
+        draw_centered(clock, x, tick_y + 58, f_small, TEXT_DIM)
+        half = max(text_w(name, f_small), text_w(clock, f_small)) / 2
+        taken.append((x - half, x + half))
+
+    # City markers
+    def draw_marker(local, name, color):
+        x = x_for(local)
+        clock = local.strftime("%H:%M")
+
+        # Big label, centred on the marker but kept inside the card
+        half = max(text_w(name, f_name), text_w(clock, f_time)) / 2
+        cx = min(max(x, CARD_X0 + LABEL_PAD + half), CARD_X1 - LABEL_PAD - half)
+        draw_centered(name, cx, 108, f_name, TEXT_BRIGHT)
+        draw_centered(clock, cx, 172, f_time, TEXT_BRIGHT)
+
+        # Stem and pointer
+        tri_top = STRIP_Y0 - 8
+        tri_tip = STRIP_Y0 + STRIP_H + 6
+        draw.line([(px(x), px(322)), (px(x), px(tri_top))], fill=color, width=px(2.5))
+        draw.polygon(
+            [(px(x - 32), px(tri_top)), (px(x + 32), px(tri_top)), (px(x), px(tri_tip))],
+            fill=MARKER_FILL, outline=color, width=px(4),
         )
 
-        # Title
-        label = label_uk if language == "uk" else label_en
-        if language == "uk":
-            time_str = format_datetime(now_local, format="d MMMM, HH:mm", locale="uk")
-        else:
-            time_str = now_local.strftime("%B %d, %I:%M %p").replace(" 0", " ")
-        title_text = f"{label}  •  {time_str}"
-        draw.text(
-            (CARD_MARGIN_X + STRIP_PADDING_X, card_y + 30),
-            title_text,
-            fill=TEXT_BRIGHT,
-            font=f_title,
-        )
+        # Small label on the tick row, only where it does not sit on a tick label
+        small = f"{name} {clock}"
+        s_half = text_w(small, f_small) / 2
+        gap = 14
+        if all(x + s_half + gap < a or x - s_half - gap > b for a, b in taken):
+            draw_centered(small, x, tick_y + 26, f_small, TEXT_DIM)
+            taken.append((x - s_half, x + s_half))
 
-        # Gradient strip
-        strip_x = CARD_MARGIN_X + STRIP_PADDING_X
-        strip_y = card_y + STRIP_Y_OFFSET
-        gradient_img = _render_gradient_strip(
-            city, tz, STRIP_W, STRIP_HEIGHT, start_utc, NUM_HOURS, STRIP_RADIUS
-        )
-        img.paste(gradient_img, (strip_x, strip_y), gradient_img)
+    # %Z gives PST or PDT as the season requires
+    draw_marker(now_us, now_us.strftime("%Z"), MARKER_US)
+    draw_marker(now_ua, "Київ" if language == "uk" else "Kyiv", MARKER_UA)
 
-        # Hour labels and date roll markers
-        prev_date = None
-        for i in range(NUM_HOURS):
-            col_utc = start_utc + datetime.timedelta(hours=i)
-            local = col_utc.astimezone(tz)
-            if language == "en":
-                h = local.hour
-                hour_text = f"{(h % 12) or 12}{'a' if h < 12 else 'p'}"
-            else:
-                hour_text = f"{local.hour:02d}"
-            x_center = strip_x + (i + 0.5) * STRIP_W / NUM_HOURS
-            bbox = f_hour.getbbox(hour_text)
-            tw = bbox[2] - bbox[0]
-            color = TEXT_LABEL if i == NOW_COL else TEXT_DIM
-            draw.text(
-                (x_center - tw / 2, strip_y + STRIP_HEIGHT + 14),
-                hour_text,
-                fill=color,
-                font=f_hour,
-            )
-            if prev_date is not None and local.date() != prev_date:
-                if language == "uk":
-                    date_label = format_datetime(local, format="d MMM", locale="uk")
-                else:
-                    date_label = local.strftime("%b %d").replace(" 0", " ")
-                bx = strip_x + i * STRIP_W / NUM_HOURS
-                draw.text(
-                    (bx + 4, strip_y + STRIP_HEIGHT + 40),
-                    date_label,
-                    fill=TEXT_DIM,
-                    font=f_date,
-                )
-            prev_date = local.date()
-
-        # NOW pill with soft glow
-        now_x = strip_x + (NOW_COL + 0.5) * STRIP_W / NUM_HOURS
-        pill_x0 = now_x - NOW_PILL_W / 2
-        pill_x1 = now_x + NOW_PILL_W / 2
-        pill_y0 = strip_y + STRIP_HEIGHT / 2 - NOW_PILL_H / 2
-        pill_y1 = strip_y + STRIP_HEIGHT / 2 + NOW_PILL_H / 2
-
-        glow_pad = 24
-        glow_img = Image.new(
-            "RGBA",
-            (int(NOW_PILL_W + glow_pad * 2), int(NOW_PILL_H + glow_pad * 2)),
-            (0, 0, 0, 0),
-        )
-        glow_draw = ImageDraw.Draw(glow_img)
-        glow_draw.rounded_rectangle(
-            [glow_pad, glow_pad, glow_pad + NOW_PILL_W, glow_pad + NOW_PILL_H],
-            radius=NOW_PILL_RADIUS,
-            fill=NOW_FILL + (160,),
-        )
-        glow_img = glow_img.filter(ImageFilter.GaussianBlur(radius=12))
-        img.paste(glow_img, (int(pill_x0 - glow_pad), int(pill_y0 - glow_pad)), glow_img)
-
-        # Solid pill
-        draw.rounded_rectangle(
-            [pill_x0, pill_y0, pill_x1, pill_y1],
-            radius=NOW_PILL_RADIUS,
-            fill=NOW_FILL,
-        )
-
-        # "NOW" near top
-        now_label = "ЗАРАЗ" if language == "uk" else "NOW"
-        nbbox = f_now_label.getbbox(now_label)
-        nw = nbbox[2] - nbbox[0]
-        draw.text((now_x - nw / 2, pill_y0 + 16), now_label, fill=NOW_TEXT, font=f_now_label)
-
-        # Current hour near bottom
-        if language == "en":
-            h = now_local.hour
-            now_hour_text = f"{(h % 12) or 12}{'a' if h < 12 else 'p'}"
-        else:
-            now_hour_text = f"{now_local.hour:02d}"
-        hbbox = f_now_hour.getbbox(now_hour_text)
-        hw = hbbox[2] - hbbox[0]
-        draw.text((now_x - hw / 2, pill_y1 - 32), now_hour_text, fill=NOW_TEXT, font=f_now_hour)
-
-    draw_card(CARD_Y_US, city_us, tz_us, "US · Pacific Time", "США · Тихоокеанський час", now_us)
-    draw_card(CARD_Y_UA, city_ua, tz_ua, "Ukraine · Kyiv Time", "Україна · Київський час", now_ua)
-
-    img.convert("RGB").save(filename)
+    img.resize((W, H), Image.LANCZOS).save(filename)
 
 
 # Auto-display check

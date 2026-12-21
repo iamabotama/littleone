@@ -44,7 +44,10 @@ Someone asks Little One a question in Discord. Muse answers it. The answer appea
 - Fields: id, thread_id, from_system, to_system, subject, body, metadata (JSON), state, created_at, emailed_at, acked_at.
 - Body is plain text or Markdown, capped at 32 KB; oversize is rejected with a clear error. Little One splits answers longer than Discord's 2,000-character limit.
 - Question states: `new` (stored) → `sent` (email out) → `answered`.
-- Reply states: `new` (stored, not yet in Discord) → `delivered`.
+- Reply states: `new` (stored, not yet in Discord) → `delivering` (claimed by a
+  delivery pass) → `delivered`. A claim left sitting for five minutes is treated
+  as a crash and picked up again, which is what makes a crash repeat an answer
+  rather than lose one.
 
 ## Identities and auth
 

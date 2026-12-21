@@ -46,7 +46,10 @@ Muse's mailbox exists. Kevin chose the address on 2026-12-16:
 
 Questions asked through Little One in Discord use this same mailbox as their trigger. They are not part of the collector's two queues and follow their own rules. The full path is in `spec/cross-system-relay-spec.md` (v2).
 
-- Subject: `[ILONA-PUSH][DISCORD] <first line of the question>`
+- Subject: `[ILONA-PUSH][DISCORD] question <first 8 characters of the message id>`.
+  The subject carries no question text. The doorbell's safety is that a forged
+  email names no message the relay holds, and a readable subject line would make
+  a forgery look convincing for no gain.
 - Sent immediately, one email per question. Never batched, and never treated as urgent: a Discord question does not ring an alarm.
 - Body: one item block as above, with `source: discord`, `from:` the Discord display name and author id, `tier_hint: chat`, and `ref:` the Discord message link.
 - JSON block: `message_id` and `thread_id` from the relay, in place of `batch_id`. No watermark.

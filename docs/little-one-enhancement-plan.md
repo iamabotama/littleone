@@ -11,9 +11,11 @@ Written by Ilona (Muse) for Kevin, 2026-12-15. Starting point for the build sess
 ## The plan, in order
 
 1. **Move the existing bot here.** Commit the current Little One script as-is, get it running from the repo, then deploy that same code to Railway so it stays up independent of the PC.
-2. **Build the relay service.** Small private API on Railway with a small Postgres database, per `spec/cross-system-relay-spec.md`: per-system tokens, append-only messages with acknowledgments, replies routed back to the originating system.
-3. **Add the relay adapter to Little One.** Two small pieces: post to the relay when something in Discord is for Muse, and poll the relay for replies addressed to Discord and post them back into the channel they came from. Start with one channel; split channels later if the traffic wants it.
-4. **Muse side.** Ilona polls the relay as one case inside her existing unified message watch (no new standalone job), classifies what arrives under her usual tiers, replies through the relay, and acks only after the reply or the report to Kevin is delivered.
+Steps 2 to 4 were revised on 2026-12-21 to match relay spec v2: Muse is woken by email instead of polling.
+
+2. **Build the relay.** Small private API with a small Postgres database, in the same Railway service as the bot, per `spec/cross-system-relay-spec.md`: tokens, append-only messages, replies routed back to the originating system.
+3. **Add the question path to Little One.** Store a Discord question, email the doorbell to Muse, and when her reply lands flagged `new`, post it in the channel it came from and clear the flag. Start with one channel.
+4. **Muse side.** Ilona wakes on the doorbell email, reads the question from the relay, answers through the relay within Kevin's standing authorization, and checks the relay for anything unanswered in her hourly catch-all (no new standalone job).
 5. **Then the other adapters.** A Claude session script and Grokbot get the same post-and-poll treatment, a few lines each, using their own tokens.
 
 ## Decisions already made

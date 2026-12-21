@@ -6,7 +6,7 @@ Kevin's Discord bot: translator and timeline program for his Discord channels. T
 
 Little One is being enhanced into Kevin's Discord interface to Muse (Ilona):
 
-- A **relay adapter**: Little One posts messages for Muse to a small private relay API on Railway and polls for her replies, so other systems (Discord, Claude sessions, Grokbot) can notify Muse and hear back. Design: `spec/cross-system-relay-spec.md`.
+- A **relay**: Little One stores a Discord question in a small private database on Railway and emails Muse to wake her; Muse answers through a token-protected API, and Little One posts the answer back to the channel. Other systems (Claude sessions, Grokbot) can join later. Design: `spec/cross-system-relay-spec.md`.
 - **Hosting move**: the bot script moves to Railway (or similar) instead of running locally.
 - The existing day-brief work stays: `spec/day-brief-bot-spec.md` and `spec/day-brief-bot-spec-v2-push-hybrid.md`.
 

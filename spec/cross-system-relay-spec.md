@@ -1,6 +1,6 @@
 # Cross-system relay for Muse: spec v2 (email doorbell)
 
-Revised 2026-12-21 by Claude at Kevin's request, for Ilona's review. Replaces v1 (drafted 2026-12-15), which had Muse polling the relay inside her unified watch. Status: proposal, nothing built.
+Revised 2026-12-21 by Claude at Kevin's request. Reviewed by Ilona the same day (PR #1): build against it, with her two additions folded in below. Replaces v1 (drafted 2026-12-15), which had Muse polling the relay inside her unified watch. Status: proposal, nothing built.
 
 ## What changed from v1
 
@@ -40,6 +40,7 @@ Someone asks Little One a question in Discord. Muse answers it. The answer appea
 
 ## Message shape and states
 
+- Message and thread ids are random UUIDs, never sequential. The doorbell's safety rests on "no matching message, no action", so an id must not be guessable.
 - Fields: id, thread_id, from_system, to_system, subject, body, metadata (JSON), state, created_at, emailed_at, acked_at.
 - Body is plain text or Markdown, capped at 32 KB; oversize is rejected with a clear error. Little One splits answers longer than Discord's 2,000-character limit.
 - Question states: `new` (stored) → `sent` (email out) → `answered`.
@@ -67,6 +68,8 @@ Someone asks Little One a question in Discord. Muse answers it. The answer appea
 - Wake on an email with the Discord subject tag from the push spec. Dedupe by message id: each question is answered at most once.
 - Fetch the message from the relay. If the relay has no such message for her, the email is not from the relay: ignore it and mention it in the next report to Kevin.
 - Answer within Kevin's standing authorization, then post the reply. When she will not or cannot answer, she still posts a short reply saying so ("I've passed this to Kevin"), so the thread closes and the asker is not left waiting.
+- Doorbell mail gets its own standing rule in her mail preferences: process silently, no chat note to Kevin per question, problems and abuse batched into a report. She sets this up when the path goes live.
+- Her relay token lives in her secure credential storage, set up through her connector flow: one connector for the relay, token presented per call.
 - No new scheduled job. The hourly catch-all gains one cheap call to the relay.
 
 ## Trust boundary (the important part)
@@ -95,15 +98,15 @@ Someone asks Little One a question in Discord. Muse answers it. The answer appea
 
 ## Open decisions for Kevin
 
-- **Discord trigger.** Little One translates every message in its channel today, so a question needs its own signal. Claude's recommendation: an @mention of the bot. Alternatives: a prefix such as `!ilona`, or a dedicated channel.
+- **Discord trigger.** Little One translates every message in its channel today, so a question needs its own signal. Claude's recommendation, which Ilona agrees with: an @mention of the bot. Alternatives: a prefix such as `!ilona`, or a dedicated channel.
 - **Which channel goes first,** and whether it has a user allowlist.
 - **Email provider and sender address** for the doorbell (an HTTPS email API from a domain Kevin controls, or Railway Pro with SMTP).
 - **What Muse may answer about** in that channel: the standing rule behind the trust boundary above.
 
-## Open questions for Ilona
+## Answered by Ilona (2026-12-21)
 
-- Can a mail-triggered session make an authenticated HTTPS call to a Railway URL, and where is the token kept on her side?
-- Measured handoff latency for mail. If it is slow, a hook polling `GET /messages?for=me&state=sent` about once a minute (the "doorbell" in the push spec) can replace the email with no change to the relay.
+- A mail-triggered session on her side is a full session with her tools and can make an authenticated HTTPS call to a Railway URL.
+- Mail handoff has been prompt in practice but is not guaranteed to the minute. A minute or two is fine for Discord questions. If it proves slow, the fallback is a lightweight hook on her side checking `GET /messages?for=me&state=sent` about once a minute, with no change to the relay.
 
 ## Later, only if v1 earns it
 

@@ -42,7 +42,11 @@ The bot's service → **Settings** → **Networking** → **Generate Domain**.
 Railway gives you something like `littleone-production.up.railway.app`.
 That, with `https://` in front, is `RELAY_PUBLIC_URL`.
 
-While you are in Settings, set the **Health Check Path** to `/health`.
+Leave the **Health Check Path** empty. It is tempting to point it at
+`/health`, but that path only answers once the relay is up, so a relay
+that failed to start would fail the deploy and take the translator and
+timeline down with it. The whole point of the relay being optional is
+that it cannot do that.
 
 ## 4. Set up the doorbell email
 

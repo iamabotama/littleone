@@ -2,6 +2,4 @@ discord.py==2.7.1
 openai==3.74.1
 pytz==2026.6
 pillow==13.0.0
-astral==3.2
-babel==2.19.0
 emoji==2.16.0

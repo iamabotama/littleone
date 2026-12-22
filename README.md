@@ -21,5 +21,5 @@ Little One is being enhanced into Kevin's Discord interface to Muse (Ilona):
 - `spec/`: design documents (source of truth for what to build)
 - `docs/`: plans and working notes. Deploying it: `docs/railway-setup.md`
 - `littlebot.py`: the bot itself — translator, timeline, and where the relay starts
-- `relay/`: the relay to Muse — database, HTTP API, doorbell email, Discord bridge
+- `relay/`: the relay to Muse — database, HTTP API, doorbell email, Discord bridge, and the formatting of her answers
 - `tests/`: checks for the relay, run against a scratch Postgres

@@ -15,7 +15,7 @@ import aiohttp
 import discord
 from aiohttp import web
 
-from . import db, mail
+from . import db, mail, present
 from .api import build_app
 
 log = logging.getLogger("relay.bridge")
@@ -49,9 +49,14 @@ def _chunks(text, size=DISCORD_LIMIT):
 
 
 class Relay:
-    def __init__(self, bot, cfg):
+    def __init__(self, bot, cfg, openai_client=None, openai_model=None,
+                 openai_max_tokens=16000):
         self.bot = bot
         self.cfg = cfg
+        # Used to shape and translate Ilona's answers before they are posted.
+        self.openai = openai_client
+        self.openai_model = openai_model
+        self.openai_max_tokens = openai_max_tokens
         self.pool = None
         self.session = None
         self._runner = None
@@ -189,14 +194,14 @@ class Relay:
 
     # --- answers ----------------------------------------------------------
 
-    async def _post(self, record, text, prefix=""):
+    async def _post(self, record, text, prefix="", reply_to=True):
         meta = record["metadata"] or {}
         channel = self.bot.get_channel(int(meta["channel_id"]))
         if channel is None:
             channel = await self.bot.fetch_channel(int(meta["channel_id"]))
 
         reference = None
-        if meta.get("message_id"):
+        if reply_to and meta.get("message_id"):
             reference = discord.MessageReference(
                 message_id=int(meta["message_id"]),
                 channel_id=int(meta["channel_id"]),
@@ -212,8 +217,17 @@ class Relay:
 
     async def _deliver_pending(self):
         for reply in await db.claim_replies(self.pool, "discord-bot"):
+            # Never raises: a formatting failure returns the answer unchanged.
+            english, ukrainian = await present.bilingual(
+                reply["body"], self.openai, self.openai_model,
+                self.openai_max_tokens,
+            )
             try:
-                await self._post(reply, reply["body"], prefix="**Ilona**\n")
+                await self._post(reply, english, prefix="**Ilona**\n")
+                # A second message rather than one long one: each language
+                # gets its own chunking and neither is buried in the other.
+                if ukrainian:
+                    await self._post(reply, ukrainian, reply_to=False)
             except Exception as exc:
                 log.error("Could not post reply %s: %s", reply["id"], exc)
                 await db.release_claim(self.pool, reply["id"])
@@ -249,7 +263,9 @@ class Relay:
                     await self._post(
                         question,
                         "Still waiting on Ilona for this one. It stays open, "
-                        "and her answer will land here when it comes.",
+                        "and her answer will land here when it comes.\n"
+                        "Досі чекаю відповіді від Ілони. Питання лишається "
+                        "відкритим, її відповідь з'явиться тут.",
                     )
             except Exception as exc:
                 log.error("Backstop failed: %s", exc)

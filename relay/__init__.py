@@ -12,7 +12,8 @@ from .config import load_relay, setting  # noqa: F401  (re-exported for littlebo
 log = logging.getLogger("relay")
 
 
-async def start(bot, default_channel_id=None):
+async def start(bot, default_channel_id=None, openai_client=None,
+                openai_model=None, openai_max_tokens=16000):
     cfg = load_relay(default_channel_id=default_channel_id)
     if not cfg.enabled:
         log.info("Relay off: DATABASE_URL, RELAY_MUSE_TOKEN or RELAY_PUBLIC_URL not set")
@@ -28,6 +29,7 @@ async def start(bot, default_channel_id=None):
 
     from .bridge import Relay  # imported late so the bot starts without asyncpg
 
-    relay = Relay(bot, cfg)
+    relay = Relay(bot, cfg, openai_client=openai_client,
+                  openai_model=openai_model, openai_max_tokens=openai_max_tokens)
     await relay.start()
     return relay

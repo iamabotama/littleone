@@ -24,6 +24,9 @@ CHANNEL_ID = int(setting("DISCORD_CHANNEL_ID", "discord", "channel_id"))
 OPENAI_API_KEY = setting("OPENAI_API_KEY", "openai", "api_key")
 # Model is configurable so the next deprecation is a config edit, not a code change
 OPENAI_MODEL = setting("OPENAI_MODEL", "openai", "model", default="gpt-5.4-mini")
+# Output budget for one OpenAI call. Reasoning tokens count against it, so
+# a long bilingual answer needs real headroom. Tunable without a deploy.
+OPENAI_MAX_TOKENS = int(setting("OPENAI_MAX_TOKENS", "openai", "max_tokens", default="16000"))
 
 # OpenAI client (v1.x / v2.x SDK)
 client = AsyncOpenAI(api_key=OPENAI_API_KEY)
@@ -122,11 +125,10 @@ Translation:
 """
     try:
         # GPT-5-family models reject max_tokens/temperature; use max_completion_tokens.
-        # Headroom is generous because reasoning tokens count against this limit.
         response = await client.chat.completions.create(
             model=OPENAI_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            max_completion_tokens=2000,
+            max_completion_tokens=OPENAI_MAX_TOKENS,
         )
         translated = (response.choices[0].message.content or "").strip()
         if not translated:
@@ -323,7 +325,13 @@ async def setup_hook():
     logged and skipped: the translator and timeline keep working."""
     global relay_runtime
     try:
-        relay_runtime = await relay.start(bot, default_channel_id=CHANNEL_ID)
+        relay_runtime = await relay.start(
+            bot,
+            default_channel_id=CHANNEL_ID,
+            openai_client=client,
+            openai_model=OPENAI_MODEL,
+            openai_max_tokens=OPENAI_MAX_TOKENS,
+        )
     except Exception as e:
         logging.error("Relay did not start, carrying on without it: %s", e)
         relay_runtime = None

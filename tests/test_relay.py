@@ -20,9 +20,30 @@ import aiohttp
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from relay import db  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from relay import db, present  # noqa: E402
 from relay.bridge import Relay, _chunks  # noqa: E402
 from relay.config import MailConfig, RelayConfig  # noqa: E402
+
+
+class FakeOpenAI:
+    """Stands in for AsyncOpenAI: client.chat.completions.create(...)."""
+
+    def __init__(self, reply=None, fail=False):
+        self.reply = reply
+        self.fail = fail
+        self.calls = []
+        self.chat = self
+        self.completions = self
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.fail:
+            raise RuntimeError("the model is having a day")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=self.reply))]
+        )
 
 MUSE_TOKEN = "test-muse-token"
 checks = []
@@ -130,7 +151,16 @@ async def main():
         role_name="ilona",
     )
 
-    relay = Relay(bot, cfg)
+    long_tail = "detail. " * 400
+    formatted = (
+        "**Standup** is at 9:15.\n- " + long_tail
+        + "\n" + present.SPLIT + "\n"
+        + "**Стендап** о 9:15.\n- " + long_tail
+    )
+    openai = FakeOpenAI(reply=formatted)
+
+    relay = Relay(bot, cfg, openai_client=openai, openai_model="test-model",
+                  openai_max_tokens=12345)
     await relay.start()
     # Start from a clean table so repeated runs do not trip the daily cap.
     async with relay.pool.acquire() as conn:
@@ -244,15 +274,30 @@ async def main():
             check("answer posted to the channel", len(channel.sent) >= 1,
                   len(channel.sent))
             if channel.sent:
+                sent = [m["content"] for m in channel.sent]
                 check("answer is attributed to Ilona",
-                      channel.sent[0]["content"].startswith("**Ilona**\n"),
-                      channel.sent[0]["content"][:30])
+                      sent[0].startswith("**Ilona**\n"), sent[0][:30])
+                check("formatting was applied",
+                      "**Standup** is at 9:15." in sent[0], sent[0][:60])
                 check("long answer is split",
-                      len(channel.sent) > 1 and
-                      all(len(m["content"]) <= 2000 for m in channel.sent),
-                      [len(m["content"]) for m in channel.sent])
+                      len(sent) > 1 and all(len(m) <= 2000 for m in sent),
+                      [len(m) for m in sent])
                 check("answer replies to the question",
                       channel.sent[0]["reference"] is not None)
+                check("the model was called with our model and budget",
+                      openai.calls and openai.calls[0]["model"] == "test-model"
+                      and openai.calls[0]["max_completion_tokens"] == 12345,
+                      openai.calls[:1])
+                ukrainian = [m for m in sent if "Стендап" in m]
+                check("ukrainian version is posted", ukrainian, sent[-1][:40])
+                check("ukrainian keeps the same formatting",
+                      ukrainian and "**Стендап** о 9:15." in ukrainian[0])
+                uk_index = sent.index(ukrainian[0]) if ukrainian else -1
+                check("ukrainian follows the english",
+                      uk_index > 0 and
+                      channel.sent[uk_index]["reference"] is None, uk_index)
+                check("the raw answer is not posted as well",
+                      not any("Standup is at 9:15 your time." in m for m in sent))
 
             async with relay.pool.acquire() as conn:
                 reply_state = await conn.fetchval(
@@ -342,6 +387,27 @@ async def main():
             quiet = await db.questions_gone_quiet(relay.pool)
             check("a quiet question is found once",
                   len(quiet) == 1 and not await db.questions_gone_quiet(relay.pool))
+
+            # 10b. Formatting never costs an answer.
+            raw = "It is just past 2am here."
+            check("a model failure falls back to the raw answer",
+                  await present.bilingual(raw, FakeOpenAI(fail=True), "m") == (raw, ""))
+            check("no client falls back to the raw answer",
+                  await present.bilingual(raw, None, "m") == (raw, ""))
+            check("an empty response falls back to the raw answer",
+                  await present.bilingual(raw, FakeOpenAI(reply=""), "m") == (raw, ""))
+            check("a missing marker still posts what came back",
+                  await present.bilingual(raw, FakeOpenAI(reply="**Hi**"), "m")
+                  == ("**Hi**", ""))
+            check("a marked response splits in two",
+                  await present.bilingual(
+                      raw, FakeOpenAI(reply=f"EN{present.SPLIT}UK"), "m")
+                  == ("EN", "UK"))
+            huge = "x" * (present.MAX_INPUT_CHARS + 1)
+            unused = FakeOpenAI(reply="should not be called")
+            check("an oversize answer skips formatting without a call",
+                  await present.bilingual(huge, unused, "m") == (huge, "")
+                  and not unused.calls)
 
             # 11. Chunking never exceeds the limit.
             check("chunker respects the limit",

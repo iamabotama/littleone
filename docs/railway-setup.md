@@ -111,6 +111,12 @@ Optional:
 | `ILONA_CHANNEL_ID` | takes questions in a different channel from the translator's |
 | `MUSE_EMAIL` | defaults to `ilomilo@muse.ai` |
 | `OPENAI_MODEL` | defaults to `gpt-5.4-mini` |
+| `OPENAI_MAX_TOKENS` | output budget for one OpenAI call; defaults to 16000 |
+
+`OPENAI_MAX_TOKENS` covers both the translator and the formatting of
+Ilona's answers. Reasoning tokens count against it, so a long answer in
+two languages needs real headroom. If answers start coming back cut off,
+raise this one variable and redeploy; nothing else changes.
 
 Railway **stages** variable changes. Click **Deploy** to commit them, or
 the service will start without them.

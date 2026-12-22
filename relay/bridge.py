@@ -132,12 +132,11 @@ class Relay:
             self.pool, author_id, self.cfg.per_user_window_minutes
         )
         if recent >= self.cfg.per_user_limit:
-            return (
-                f"That's {recent} questions for Ilona in the last "
-                f"{self.cfg.per_user_window_minutes} minutes. Give her a moment."
+            return slash.SAY["too_many"].format(
+                n=recent, minutes=self.cfg.per_user_window_minutes
             )
         if await db.questions_today(self.pool) >= self.cfg.daily_limit:
-            return "Ilona's question limit for today is used up."
+            return slash.SAY["daily_limit"]
         return None
 
     async def _ask(self, text, metadata):
@@ -163,10 +162,7 @@ class Relay:
 
         text = self._strip_mentions(message)
         if not text:
-            await message.reply(
-                "Ask Ilona something in the same message and I'll pass it on.",
-                mention_author=False,
-            )
+            await message.reply(slash.SAY["no_question"], mention_author=False)
             return True
         error = await self._limit_error(message.author.id)
         if error:
@@ -194,11 +190,7 @@ class Relay:
         else:
             # Stored either way: the backstop rings again, and Muse's
             # hourly catch-all finds it even if mail never works.
-            await message.reply(
-                "Saved your question, but the email to Ilona didn't go out. "
-                "I'll keep trying.",
-                mention_author=False,
-            )
+            await message.reply(slash.SAY["mail_failed"], mention_author=False)
         return True
 
     # --- slash commands ---------------------------------------------------
@@ -209,13 +201,12 @@ class Relay:
         question stays readable in the channel either way."""
         if self.pool is None:
             await interaction.response.send_message(
-                "The relay isn't running, so I can't reach Ilona right now.",
-                ephemeral=True,
+                slash.SAY["relay_down"], ephemeral=True
             )
             return
         if self.cfg.channel_id and interaction.channel_id != self.cfg.channel_id:
             await interaction.response.send_message(
-                "Ask Ilona from the channel she watches.", ephemeral=True
+                slash.SAY["wrong_channel"], ephemeral=True
             )
             return
 
@@ -225,7 +216,7 @@ class Relay:
         body = f"/{word} {text}".strip() if word else (text or "").strip()
         if not body:
             await interaction.response.send_message(
-                "Give me something to send her.", ephemeral=True
+                slash.SAY["empty"], ephemeral=True
             )
             return
 
@@ -238,7 +229,10 @@ class Relay:
         # command to sit unanswered, so claim the interaction first.
         await interaction.response.defer(thinking=True)
         anchor = await interaction.followup.send(
-            f"**For Ilona** · {interaction.user.display_name}\n> {body}", wait=True
+            slash.SAY["anchor"].format(
+                name=interaction.user.display_name, body=body
+            ),
+            wait=True,
         )
 
         question, sent = await self._ask(
@@ -260,11 +254,7 @@ class Relay:
             except discord.HTTPException:
                 pass
         else:
-            await interaction.followup.send(
-                "Saved your question, but the email to Ilona didn't go out. "
-                "I'll keep trying.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(slash.SAY["mail_failed"], ephemeral=True)
 
     async def _sync_commands(self):
         """Sync to the guild the watched channel is in, which is instant. A
@@ -360,10 +350,7 @@ class Relay:
                 for question in await db.questions_gone_quiet(self.pool):
                     await self._post(
                         question,
-                        "Still waiting on Ilona for this one. It stays open, "
-                        "and her answer will land here when it comes.\n"
-                        "Досі чекаю відповіді від Ілони. Питання лишається "
-                        "відкритим, її відповідь з'явиться тут.",
+                        slash.SAY["still_waiting"],
                     )
             except Exception as exc:
                 log.error("Backstop failed: %s", exc)

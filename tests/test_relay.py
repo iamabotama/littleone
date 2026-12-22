@@ -85,8 +85,10 @@ class FakeResponse:
         self.messages = []
         self.deferred = False
 
-    async def send_message(self, content, ephemeral=False):
-        self.messages.append({"content": content, "ephemeral": ephemeral})
+    async def send_message(self, content=None, embeds=None, ephemeral=False):
+        self.messages.append(
+            {"content": content, "embeds": embeds or [], "ephemeral": ephemeral}
+        )
 
     async def defer(self, thinking=False):
         self.deferred = True
@@ -459,10 +461,28 @@ async def main():
                       if c.name in open_to_all | {"help"}),
                   sorted(open_to_all))
             check("help is one of them and needs no relay",
-                  "help" in names and "/ilona" in slash.HELP)
+                  "help" in names and "/ilona" in slash.HELP_EN)
+
+            help_command = next(c for c in bot.tree.commands if c.name == "help")
+            help_interaction = FakeInteraction(channel, asker_en := FakeAuthor(5005))
+            await help_command.callback(help_interaction)
+            shown = help_interaction.response.messages[0]
+            check("help answers privately with both languages",
+                  shown["ephemeral"] and len(shown["embeds"]) == 2,
+                  shown.get("embeds"))
+            check("help carries the english and the ukrainian",
+                  len(shown["embeds"]) == 2
+                  and "Two ways to reach her" in shown["embeds"][0].description
+                  and "Два способи" in shown["embeds"][1].description)
+            check("every description carries both languages",
+                  all(" · " in c[1] and len(c[1]) <= 100 for c in slash.COMMANDS),
+                  [(c[0], len(c[1])) for c in slash.COMMANDS if len(c[1]) > 100])
+            check("what the bot says is bilingual",
+                  all("\n" in v for k, v in slash.SAY.items() if k != "anchor"),
+                  [k for k, v in slash.SAY.items()
+                   if k != "anchor" and "\n" not in v])
 
             asker = FakeAuthor(3003, "Rowan")
-            before = len(channel.sent)
             interaction = FakeInteraction(channel, asker)
             await relay.handle_slash(interaction, "ring", "the roof is leaking")
             check("the slash command deferred first", interaction.response.deferred)

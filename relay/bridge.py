@@ -15,7 +15,7 @@ import aiohttp
 import discord
 from aiohttp import web
 
-from . import db, mail, present
+from . import commands as slash, db, mail, present
 from .api import build_app
 
 log = logging.getLogger("relay.bridge")
@@ -74,9 +74,12 @@ class Relay:
         await self._runner.setup()
         await web.TCPSite(self._runner, "0.0.0.0", self.cfg.port).start()
 
+        slash.register(self.bot.tree, self)
+
         self._tasks = [
             asyncio.create_task(self._delivery_loop()),
             asyncio.create_task(self._backstop_loop()),
+            asyncio.create_task(self._sync_commands()),
         ]
         log.info(
             "Relay listening on port %s, doorbell via %s to %s",
@@ -123,23 +126,30 @@ class Relay:
             text = text.replace(f"<@&{role.id}>", " ")
         return " ".join(text.split())
 
-    async def _within_limits(self, message):
+    async def _limit_error(self, author_id):
+        """The reason this question is refused, or None."""
         recent = await db.recent_question_count(
-            self.pool, message.author.id, self.cfg.per_user_window_minutes
+            self.pool, author_id, self.cfg.per_user_window_minutes
         )
         if recent >= self.cfg.per_user_limit:
-            await message.reply(
+            return (
                 f"That's {recent} questions for Ilona in the last "
-                f"{self.cfg.per_user_window_minutes} minutes. Give her a moment.",
-                mention_author=False,
+                f"{self.cfg.per_user_window_minutes} minutes. Give her a moment."
             )
-            return False
         if await db.questions_today(self.pool) >= self.cfg.daily_limit:
-            await message.reply(
-                "Ilona's question limit for today is used up.", mention_author=False
-            )
-            return False
-        return True
+            return "Ilona's question limit for today is used up."
+        return None
+
+    async def _ask(self, text, metadata):
+        """Store a question and ring the doorbell. Shared by both routes."""
+        question = await db.add_question(
+            self.pool, text, metadata, subject=text[:120]
+        )
+        log.info("Question %s from %s", question["id"], metadata.get("author_name"))
+        sent = await mail.send_doorbell(self.cfg, self.session, question)
+        if sent:
+            await db.mark_emailed(self.pool, question["id"])
+        return question, sent
 
     async def handle_message(self, message):
         """True when this message was a question for Ilona and is handled,
@@ -158,11 +168,12 @@ class Relay:
                 mention_author=False,
             )
             return True
-        if not await self._within_limits(message):
+        error = await self._limit_error(message.author.id)
+        if error:
+            await message.reply(error, mention_author=False)
             return True
 
-        question = await db.add_question(
-            self.pool,
+        question, sent = await self._ask(
             text,
             {
                 "author_id": str(message.author.id),
@@ -171,13 +182,11 @@ class Relay:
                 "guild_id": str(message.guild.id) if message.guild else None,
                 "message_id": str(message.id),
                 "jump_url": message.jump_url,
+                "via": "mention",
             },
-            subject=text[:120],
         )
-        log.info("Question %s from %s", question["id"], message.author)
 
-        if await mail.send_doorbell(self.cfg, self.session, question):
-            await db.mark_emailed(self.pool, question["id"])
+        if sent:
             try:
                 await message.add_reaction("📨")
             except discord.HTTPException:
@@ -191,6 +200,95 @@ class Relay:
                 mention_author=False,
             )
         return True
+
+    # --- slash commands ---------------------------------------------------
+
+    async def handle_slash(self, interaction, word, text):
+        """A slash command leaves no message to thread the answer under, so
+        the bot posts the question visibly and uses that as the anchor. The
+        question stays readable in the channel either way."""
+        if self.pool is None:
+            await interaction.response.send_message(
+                "The relay isn't running, so I can't reach Ilona right now.",
+                ephemeral=True,
+            )
+            return
+        if self.cfg.channel_id and interaction.channel_id != self.cfg.channel_id:
+            await interaction.response.send_message(
+                "Ask Ilona from the channel she watches.", ephemeral=True
+            )
+            return
+
+        # Ilona's worker expects the slash: "/ring the roof is leaking".
+        # /ilona is our own front door, not one of her commands, so that
+        # one sends the bare question exactly as a mention would.
+        body = f"/{word} {text}".strip() if word else (text or "").strip()
+        if not body:
+            await interaction.response.send_message(
+                "Give me something to send her.", ephemeral=True
+            )
+            return
+
+        error = await self._limit_error(interaction.user.id)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True)
+            return
+
+        # Storing and ringing the doorbell take longer than Discord allows a
+        # command to sit unanswered, so claim the interaction first.
+        await interaction.response.defer(thinking=True)
+        anchor = await interaction.followup.send(
+            f"**For Ilona** · {interaction.user.display_name}\n> {body}", wait=True
+        )
+
+        question, sent = await self._ask(
+            body,
+            {
+                "author_id": str(interaction.user.id),
+                "author_name": interaction.user.display_name,
+                "channel_id": str(interaction.channel_id),
+                "guild_id": str(interaction.guild_id) if interaction.guild_id else None,
+                "message_id": str(anchor.id),
+                "jump_url": getattr(anchor, "jump_url", None),
+                "via": "slash",
+            },
+        )
+
+        if sent:
+            try:
+                await anchor.add_reaction("\U0001F4E8")
+            except discord.HTTPException:
+                pass
+        else:
+            await interaction.followup.send(
+                "Saved your question, but the email to Ilona didn't go out. "
+                "I'll keep trying.",
+                ephemeral=True,
+            )
+
+    async def _sync_commands(self):
+        """Sync to the guild the watched channel is in, which is instant. A
+        global sync can take up to an hour to show up in Discord."""
+        await self.bot.wait_until_ready()
+        try:
+            guild = None
+            if self.cfg.channel_id:
+                guild = getattr(self.bot.get_channel(self.cfg.channel_id), "guild", None)
+            if guild is not None:
+                self.bot.tree.copy_global_to(guild=guild)
+                synced = await self.bot.tree.sync(guild=guild)
+                log.info("Synced %s slash commands to %s", len(synced), guild)
+            else:
+                synced = await self.bot.tree.sync()
+                log.info(
+                    "Synced %s slash commands globally; they can take up to an "
+                    "hour to appear", len(synced),
+                )
+        except Exception as exc:
+            log.error(
+                "Could not sync slash commands: %s. Is the bot invited with the "
+                "applications.commands scope?", exc,
+            )
 
     # --- answers ----------------------------------------------------------
 

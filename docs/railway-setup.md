@@ -164,6 +164,32 @@ type the name they mean, rather than the bot's.
 Mentioning the bot itself also works and always will, which is a useful
 fallback if the role is ever misconfigured.
 
+## 8b. Slash commands
+
+`@Little One <question>` works with no setup. The slash commands need one
+extra thing, because Discord gates them behind their own scope.
+
+1. Discord Developer Portal → your application → **OAuth2** → **URL Generator**.
+2. Scopes: tick **`bot`** *and* **`applications.commands`**.
+3. Bot permissions: the same ones it already has (Send Messages, Read
+   Message History, Add Reactions, Attach Files).
+4. Copy the generated URL, open it, and pick your server.
+
+This re-authorizes the same bot. It keeps its token, its name and its
+history; it just gains the right to register commands. Without that scope
+the bot runs fine and the log says it could not sync.
+
+The commands sync themselves to the server the watched channel is in,
+which is instant. A global sync can take up to an hour, so if the channel
+is not reachable at startup the log says so.
+
+**Who can use what.** The commands that reach your phone, calendar or
+files — `/ring`, `/remind`, `/book`, `/status`, `/deliver` — default to
+Manage Server, so only you see them. `/ilona`, `/note`, `/ping` and
+`/help` are open to the channel. Change any of it in Discord under
+**Server Settings → Integrations → Little One**, per command, with no
+redeploy.
+
 ## 9. Test it end to end
 
 1. In the watched channel, type `@Ilona what time is it in Kyiv?`

@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from types import SimpleNamespace  # noqa: E402
 
+from relay import commands as slash  # noqa: E402
 from relay import db, present  # noqa: E402
 from relay.bridge import Relay, _chunks  # noqa: E402
 from relay.config import MailConfig, RelayConfig  # noqa: E402
@@ -63,9 +64,58 @@ def free_port():
 # --- Discord stand-ins -----------------------------------------------------
 
 
+class FakeTree:
+    def __init__(self):
+        self.commands = []
+        self.synced_to = []
+
+    def add_command(self, command, **kwargs):
+        self.commands.append(command)
+
+    def copy_global_to(self, guild=None):
+        pass
+
+    async def sync(self, guild=None):
+        self.synced_to.append(guild)
+        return self.commands
+
+
+class FakeResponse:
+    def __init__(self):
+        self.messages = []
+        self.deferred = False
+
+    async def send_message(self, content, ephemeral=False):
+        self.messages.append({"content": content, "ephemeral": ephemeral})
+
+    async def defer(self, thinking=False):
+        self.deferred = True
+
+
+class FakeFollowup:
+    def __init__(self, channel):
+        self.channel = channel
+        self.messages = []
+
+    async def send(self, content, wait=False, ephemeral=False):
+        self.messages.append({"content": content, "ephemeral": ephemeral})
+        return FakeMessage(content, None, self.channel,
+                           message_id=90000 + len(self.messages))
+
+
+class FakeInteraction:
+    def __init__(self, channel, user, guild_id=999):
+        self.channel_id = channel.id
+        self.guild_id = guild_id
+        self.user = user
+        self.response = FakeResponse()
+        self.followup = FakeFollowup(channel)
+
+
 class FakeChannel:
     def __init__(self, channel_id):
         self.id = channel_id
+        self.guild = FakeGuild()
         self.sent = []
 
     async def send(self, content=None, reference=None, mention_author=None, file=None):
@@ -118,6 +168,7 @@ class FakeBot:
     def __init__(self, channel):
         self.user = FakeAuthor(777, "Little One", bot=True)
         self._channel = channel
+        self.tree = FakeTree()
 
     async def wait_until_ready(self):
         return
@@ -387,6 +438,95 @@ async def main():
             quiet = await db.questions_gone_quiet(relay.pool)
             check("a quiet question is found once",
                   len(quiet) == 1 and not await db.questions_gone_quiet(relay.pool))
+
+            # 10a. Slash commands.
+            names = [c.name for c in bot.tree.commands]
+            check("every command is registered",
+                  sorted(names) == sorted(
+                      ["help"] + [c[0] for c in slash.COMMANDS]), names)
+            check("the commands were synced to the guild",
+                  bot.tree.synced_to and bot.tree.synced_to[0] is not None,
+                  bot.tree.synced_to)
+            restricted = {c[0] for c in slash.COMMANDS if c[4]}
+            open_to_all = {c[0] for c in slash.COMMANDS if not c[4]}
+            check("sensitive commands are behind Manage Server",
+                  all(c.default_permissions is not None
+                      for c in bot.tree.commands if c.name in restricted),
+                  sorted(restricted))
+            check("conversational commands are open",
+                  all(c.default_permissions is None
+                      for c in bot.tree.commands
+                      if c.name in open_to_all | {"help"}),
+                  sorted(open_to_all))
+            check("help is one of them and needs no relay",
+                  "help" in names and "/ilona" in slash.HELP)
+
+            asker = FakeAuthor(3003, "Rowan")
+            before = len(channel.sent)
+            interaction = FakeInteraction(channel, asker)
+            await relay.handle_slash(interaction, "ring", "the roof is leaking")
+            check("the slash command deferred first", interaction.response.deferred)
+            anchor = interaction.followup.messages[0]
+            check("the question is posted visibly",
+                  "the roof is leaking" in anchor["content"]
+                  and not anchor["ephemeral"], anchor)
+
+            async with relay.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM messages
+                     WHERE metadata->>'via' = 'slash' ORDER BY created_at DESC
+                     LIMIT 1
+                    """
+                )
+            check("the command word rides in the body, slash and all",
+                  row and row["body"] == "/ring the roof is leaking",
+                  row["body"] if row else None)
+            check("the anchor is what the answer will reply to",
+                  row and row["metadata"]["message_id"] == "90001",
+                  row["metadata"].get("message_id") if row else None)
+            check("the doorbell went out", row and row["state"] == "sent",
+                  row["state"] if row else None)
+
+            # A command with no text still carries its word.
+            await relay.handle_slash(FakeInteraction(channel, asker), "ping", "")
+            async with relay.pool.acquire() as conn:
+                check("a wordless command still says something",
+                      await conn.fetchval(
+                          "SELECT body FROM messages ORDER BY created_at DESC LIMIT 1"
+                      ) == "/ping")
+
+            # Wrong channel is refused, privately, and stores nothing.
+            elsewhere = FakeChannel(5555)
+            wrong = FakeInteraction(elsewhere, asker)
+            async with relay.pool.acquire() as conn:
+                count_before = await conn.fetchval("SELECT count(*) FROM messages")
+            await relay.handle_slash(wrong, "", "hello from another room")
+            check("another channel is refused privately",
+                  wrong.response.messages
+                  and wrong.response.messages[0]["ephemeral"],
+                  wrong.response.messages)
+            async with relay.pool.acquire() as conn:
+                check("a refused command stores nothing",
+                      await conn.fetchval("SELECT count(*) FROM messages")
+                      == count_before)
+
+            # Empty input is refused before anything is stored.
+            empty = FakeInteraction(channel, asker)
+            await relay.handle_slash(empty, "", "   ")
+            check("an empty question is refused",
+                  empty.response.messages
+                  and not empty.response.deferred, empty.response.messages)
+
+            # The rate limit applies to slash commands too.
+            noisy_interaction = None
+            for i in range(6):
+                noisy_interaction = FakeInteraction(channel, FakeAuthor(4004, "Loud"))
+                await relay.handle_slash(noisy_interaction, "", f"question {i}")
+            check("slash commands are rate limited too",
+                  noisy_interaction.response.messages
+                  and "moment" in noisy_interaction.response.messages[0]["content"],
+                  noisy_interaction.response.messages)
 
             # 10b. Formatting never costs an answer.
             raw = "It is just past 2am here."

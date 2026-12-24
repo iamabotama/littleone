@@ -89,6 +89,8 @@ COMMANDS = [
      "ping", False, False),
     ("ring", "Get Kevin's attention now, with an alarm · Терміново, із сигналом",
      "ring", True, True),
+    ("text", "Text this message to Kevin's phone · Надіслати це Кевіну як SMS",
+     "text", True, True),
     ("remind", "File a reminder for Kevin · Створити нагадування для Кевіна",
      "remind", True, True),
     ("book", "Ask for Kevin's open times · Запитати, коли Кевін вільний",
@@ -114,6 +116,7 @@ Her answer posts in the channel, in English and Ukrainian.
 **Kevin only**
 These reach his phone, calendar or files.
 - `/ring <message>` — his attention now, with an alarm
+- `/text <message>` — she texts it to his phone, word for word
 - `/remind <what and when>` — `/remind call the bank Friday`
 - `/book <what to arrange>` — his open times. Free/busy only, never what the entries are.
 - `/status` — is he around? Answers at the level of "busy until 3".
@@ -140,6 +143,7 @@ HELP_UK = """Два способи звернутися до неї, обидв�
 **Лише для Кевіна**
 Ці команди доходять до його телефона, календаря або файлів.
 - `/ring <повідомлення>` — привернути увагу негайно, із сигналом
+- `/text <повідомлення>` — вона надішле це йому як SMS, слово в слово
 - `/remind <що і коли>` — `/remind call the bank Friday`
 - `/book <що потрібно узгодити>` — коли він вільний. Лише зайнятий/вільний, без деталей.
 - `/status` — чи він на місці? Відповідь рівня «зайнятий до 15:00».

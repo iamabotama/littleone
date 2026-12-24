@@ -184,7 +184,7 @@ which is instant. A global sync can take up to an hour, so if the channel
 is not reachable at startup the log says so.
 
 **Who can use what.** The commands that reach your phone, calendar or
-files — `/ring`, `/remind`, `/book`, `/status`, `/deliver` — default to
+files — `/ring`, `/text`, `/remind`, `/book`, `/status`, `/deliver` — default to
 Manage Server, so only you see them. `/ilona`, `/note`, `/ping` and
 `/help` are open to the channel. Change any of it in Discord under
 **Server Settings → Integrations → Little One**, per command, with no

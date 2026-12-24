@@ -1,7 +1,8 @@
 """The HTTP API Muse calls.
 
-Small on purpose: fetch a message, answer it, acknowledge it, and one
-listing for her hourly catch-all. The sender is taken from the token,
+Small on purpose: fetch a message, answer it, acknowledge it, one
+listing for her hourly catch-all, and one way to put a post in the channel
+that is not an answer to anything. The sender is taken from the token,
 never from the request body.
 """
 
@@ -32,6 +33,21 @@ def _public(record):
         "state": record["state"],
         "in_reply_to": str(record["in_reply_to"]) if record["in_reply_to"] else None,
         "created_at": record["created_at"].isoformat(),
+    }
+
+
+def _public_post(record):
+    """An outbound post as JSON. `state` is pending, posted or failed."""
+    return {
+        "id": str(record["id"]),
+        "text": record["text"],
+        "state": record["state"],
+        "idempotency_key": record["idempotency_key"],
+        # A string: Discord ids are too big for some JSON readers' numbers.
+        "discord_message_id": record["discord_message_id"],
+        "error": record["error"],
+        "created_at": record["created_at"].isoformat(),
+        "posted_at": record["posted_at"].isoformat() if record["posted_at"] else None,
     }
 
 
@@ -168,6 +184,61 @@ async def post_message(request):
     return web.json_response({"message": _public(record)}, status=201)
 
 
+# Long enough for any sensible key (a UUID is 36), short enough to index.
+MAX_IDEMPOTENCY_KEY = 200
+
+
+async def post_post(request):
+    """POST /posts — text for the channel that is not a reply.
+
+    The row is stored here and the bot carries it to Discord. 201 with the
+    new row; 200 with the original row when the key has been used before.
+    """
+    payload = await _json_body(request)
+
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return web.json_response({"error": "text is required"}, status=400)
+    text = text.strip()
+    if len(text.encode("utf-8")) > db.MAX_BODY_BYTES:
+        return web.json_response(
+            {"error": f"text over {db.MAX_BODY_BYTES} bytes"}, status=413
+        )
+
+    key = payload.get("idempotency_key")
+    if not isinstance(key, str) or not key.strip():
+        return web.json_response(
+            {"error": "idempotency_key is required"}, status=400
+        )
+    key = key.strip()
+    if len(key) > MAX_IDEMPOTENCY_KEY:
+        return web.json_response(
+            {"error": f"idempotency_key over {MAX_IDEMPOTENCY_KEY} characters"},
+            status=400,
+        )
+
+    record, created = await db.add_post(
+        request.app["pool"], text, key, request["system"]
+    )
+    if created:
+        log.info("Post %s stored (%s characters)", record["id"], len(text))
+        on_reply = request.app.get("on_reply")
+        if on_reply is not None:
+            on_reply()  # wake the delivery loop
+    return web.json_response(_public_post(record), status=201 if created else 200)
+
+
+async def get_post(request):
+    """GET /posts/{id} — did it land? pending, posted or failed."""
+    post_id = _uuid_or_none(request.match_info["post_id"])
+    if post_id is None:
+        return web.json_response({"error": "bad post id"}, status=400)
+    record = await db.get_post(request.app["pool"], post_id, request["system"])
+    if record is None:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.json_response(_public_post(record))
+
+
 def build_app(pool, cfg, on_reply=None):
     app = web.Application(
         middlewares=[auth_middleware], client_max_size=db.MAX_BODY_BYTES * 2
@@ -183,6 +254,8 @@ def build_app(pool, cfg, on_reply=None):
             web.post("/messages", post_message),
             web.post("/messages/{message_id}/ack", post_ack),
             web.post("/threads/{thread_id}/replies", post_reply),
+            web.post("/posts", post_post),
+            web.get("/posts/{post_id}", get_post),
         ]
     )
     return app

@@ -6,6 +6,10 @@ doorbell email goes out, and the asker gets a reaction so they know it
 landed. When Muse answers, the reply arrives flagged `new`; it is posted
 in the channel it came from and only then marked delivered, so a crash
 repeats an answer rather than losing one.
+
+Muse can also hand over a post that answers nothing. That goes to the
+channel the bot is configured with, once: it ends up posted or failed,
+and a failed one is never sent again on its own.
 """
 
 import asyncio
@@ -323,9 +327,77 @@ class Relay:
             await db.mark_delivered(self.pool, reply["id"])
             log.info("Delivered reply %s", reply["id"])
 
+    # --- outbound posts ---------------------------------------------------
+
+    async def _post_channel(self):
+        if not self.cfg.channel_id:
+            raise RuntimeError("no channel configured for the bot")
+        channel = self.bot.get_channel(self.cfg.channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(self.cfg.channel_id)
+        if channel is None:
+            raise RuntimeError(f"channel {self.cfg.channel_id} not found")
+        return channel
+
+    async def _deliver_posts(self):
+        """Carry Muse's outbound posts into the channel, the way answers
+        go: under Ilona's name, shaped, and in both languages.
+
+        One try each. Whatever goes wrong is written on the row as
+        'failed' for Muse to read back; nothing here sends a post twice.
+        """
+        for post in await db.fail_interrupted_posts(self.pool):
+            log.error("Post %s was interrupted mid-delivery; marked failed", post["id"])
+
+        for post in await db.claim_posts(self.pool):
+            first_id = None
+            try:
+                channel = await self._post_channel()
+                # Never raises: a formatting failure returns the text unchanged.
+                english, ukrainian = await present.bilingual(
+                    post["text"], self.openai, self.openai_model,
+                    self.openai_max_tokens,
+                )
+                chunks = _chunks(english or post["text"])
+                for index, chunk in enumerate(chunks):
+                    try:
+                        sent = await channel.send(
+                            f"**Ilona**\n{chunk}" if index == 0 else chunk
+                        )
+                    except Exception as exc:
+                        if index:
+                            raise RuntimeError(
+                                f"stopped after {index} of {len(chunks)} "
+                                f"messages: {exc}"
+                            ) from exc
+                        raise
+                    if first_id is None:
+                        first_id = sent.id
+            except Exception as exc:
+                log.error("Could not post %s: %s", post["id"], exc)
+                await db.mark_post_failed(
+                    self.pool, post["id"], f"{type(exc).__name__}: {exc}",
+                    discord_message_id=first_id,
+                )
+                continue
+
+            # The post itself is in the channel, so it is 'posted' whatever
+            # happens to the translation that follows it.
+            await db.mark_posted(self.pool, post["id"], first_id)
+            log.info("Delivered post %s as Discord message %s", post["id"], first_id)
+            if ukrainian:
+                try:
+                    for chunk in _chunks(ukrainian):
+                        await channel.send(chunk)
+                except Exception as exc:
+                    log.error(
+                        "Post %s is up, but its Ukrainian version failed: %s",
+                        post["id"], exc,
+                    )
+
     async def _delivery_loop(self):
-        """Woken by the API the moment an answer lands, and in any case
-        every SWEEP_SECONDS, which is what covers a restart."""
+        """Woken by the API the moment an answer or a post lands, and in
+        any case every SWEEP_SECONDS, which is what covers a restart."""
         await self.bot.wait_until_ready()
         while True:
             try:
@@ -337,6 +409,10 @@ class Relay:
                 await self._deliver_pending()
             except Exception as exc:
                 log.error("Delivery sweep failed: %s", exc)
+            try:
+                await self._deliver_posts()
+            except Exception as exc:
+                log.error("Post sweep failed: %s", exc)
 
     async def _backstop_loop(self):
         await self.bot.wait_until_ready()

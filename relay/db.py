@@ -4,6 +4,9 @@ table for the little pieces of state Railway's ephemeral disk cannot keep.
 A message is never edited or deleted by a client; only its state moves
 forward. Question: new -> sent -> answered. Reply: new -> delivering ->
 delivered.
+
+Outbound posts live in their own table: text Muse wants put in the channel
+that is not an answer to anything. Post: pending -> posted, or -> failed.
 """
 
 import json
@@ -36,6 +39,26 @@ CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_system, state, created
 -- retried POST from posting the same answer twice.
 CREATE UNIQUE INDEX IF NOT EXISTS messages_one_reply
     ON messages (in_reply_to) WHERE in_reply_to IS NOT NULL;
+
+-- Text Muse wants posted in the channel that is not a reply to a question.
+-- No channel is stored: the bot delivers to the channel it is configured
+-- with. The unique key is what makes one idempotency key one post, ever.
+CREATE TABLE IF NOT EXISTS outbound_posts (
+    id                 UUID PRIMARY KEY,
+    from_system        TEXT NOT NULL,
+    idempotency_key    TEXT NOT NULL,
+    text               TEXT NOT NULL,
+    state              TEXT NOT NULL DEFAULT 'pending',
+    error              TEXT,
+    discord_message_id TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claimed_at         TIMESTAMPTZ,
+    posted_at          TIMESTAMPTZ,
+    UNIQUE (from_system, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS outbound_posts_pending
+    ON outbound_posts (created_at) WHERE state = 'pending';
 
 CREATE TABLE IF NOT EXISTS bot_state (
     key        TEXT PRIMARY KEY,
@@ -239,6 +262,119 @@ async def ack(pool, message_id, system):
             message_id, system,
         )
         return result.endswith("1")
+
+
+# --- outbound posts ----------------------------------------------------------
+
+
+async def add_post(pool, text, idempotency_key, from_system):
+    """Store a post for the channel.
+
+    Returns (row, created). A second call with the same key returns the
+    first row with created=False and stores nothing, whatever text it
+    carries, so a retry cannot put a second message in the channel.
+    """
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO outbound_posts (id, from_system, idempotency_key, text)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (from_system, idempotency_key) DO NOTHING
+            RETURNING *
+            """,
+            uuid.uuid4(), from_system, idempotency_key, text,
+        )
+        if row is not None:
+            return row, True
+        row = await conn.fetchrow(
+            """
+            SELECT * FROM outbound_posts
+             WHERE from_system = $1 AND idempotency_key = $2
+            """,
+            from_system, idempotency_key,
+        )
+        return row, False
+
+
+async def get_post(pool, post_id, for_system):
+    """A post, but only to the system that made it."""
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT * FROM outbound_posts WHERE id = $1 AND from_system = $2",
+            post_id, for_system,
+        )
+
+
+async def claim_posts(pool, limit=10):
+    """Take ownership of posts waiting to go out, oldest first.
+
+    A post is claimed once and never again: unlike a reply, a post that
+    fails or is interrupted is not retried, so nothing here picks up an
+    old claim. The state stays 'pending' while it is on its way.
+    """
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            UPDATE outbound_posts SET claimed_at = now()
+             WHERE id IN (
+                   SELECT id FROM outbound_posts
+                    WHERE state = 'pending' AND claimed_at IS NULL
+                    ORDER BY created_at
+                    LIMIT $1
+                    FOR UPDATE SKIP LOCKED)
+            RETURNING *
+            """,
+            limit,
+        )
+    return sorted(rows, key=lambda row: row["created_at"])
+
+
+async def mark_posted(pool, post_id, discord_message_id):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE outbound_posts
+               SET state = 'posted', posted_at = now(), error = NULL,
+                   discord_message_id = $2
+             WHERE id = $1
+            """,
+            post_id, str(discord_message_id),
+        )
+
+
+async def mark_post_failed(pool, post_id, error, discord_message_id=None):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE outbound_posts
+               SET state = 'failed', error = $2, discord_message_id = $3
+             WHERE id = $1 AND state = 'pending'
+            """,
+            post_id, error[:300],
+            str(discord_message_id) if discord_message_id else None,
+        )
+
+
+async def fail_interrupted_posts(pool, stale_minutes=5):
+    """Posts claimed and then never finished: the bot stopped mid-delivery.
+
+    They are not sent again, because part or all of one may already be in
+    the channel. They are marked failed so the sender can see it and
+    decide, rather than left reading 'pending' forever.
+    """
+    async with pool.acquire() as conn:
+        return await conn.fetch(
+            """
+            UPDATE outbound_posts
+               SET state = 'failed',
+                   error = 'interrupted mid-delivery; it may or may not '
+                           'have reached the channel'
+             WHERE state = 'pending'
+               AND claimed_at < now() - make_interval(mins => $1)
+            RETURNING *
+            """,
+            stale_minutes,
+        )
 
 
 # --- backstops -------------------------------------------------------------

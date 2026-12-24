@@ -119,10 +119,16 @@ class FakeChannel:
         self.id = channel_id
         self.guild = FakeGuild()
         self.sent = []
+        self.fail = False  # set to make Discord refuse the next sends
 
     async def send(self, content=None, reference=None, mention_author=None, file=None):
-        self.sent.append({"content": content, "reference": reference})
-        return FakeMessage("", None, self, message_id=uuid.uuid4().int % 10**18)
+        if self.fail:
+            raise RuntimeError("Discord said no")
+        message_id = uuid.uuid4().int % 10**18
+        self.sent.append(
+            {"content": content, "reference": reference, "id": message_id}
+        )
+        return FakeMessage("", None, self, message_id=message_id)
 
 
 class FakeAuthor:
@@ -217,7 +223,7 @@ async def main():
     await relay.start()
     # Start from a clean table so repeated runs do not trip the daily cap.
     async with relay.pool.acquire() as conn:
-        await conn.execute("TRUNCATE messages, bot_state")
+        await conn.execute("TRUNCATE messages, bot_state, outbound_posts")
 
     base = cfg.public_url
     auth = {"Authorization": f"Bearer {MUSE_TOKEN}"}
@@ -573,6 +579,184 @@ async def main():
             check("chunker respects the limit",
                   all(len(c) <= 1900 for c in _chunks("word " * 5000)))
             check("short text is one chunk", _chunks("hello") == ["hello"])
+
+            # 12. Outbound posts: text for the channel that answers nothing.
+            async with relay.pool.acquire() as conn:
+                messages_before_posts = await conn.fetchval(
+                    "SELECT count(*) FROM messages")
+            async def wait_for_post(post_id, timeout=6.0):
+                """Poll GET /posts/{id} until it leaves 'pending'."""
+                row = None
+                for _ in range(int(timeout / 0.1)):
+                    async with http.get(f"{base}/posts/{post_id}", headers=auth) as r:
+                        row = await r.json()
+                    if row.get("state") != "pending":
+                        break
+                    await asyncio.sleep(0.1)
+                await asyncio.sleep(0.3)  # let the Ukrainian half go out too
+                return row
+
+            async with http.post(
+                f"{base}/posts", json={"text": "hi", "idempotency_key": "k0"}
+            ) as r:
+                check("a post needs a token", r.status == 401, r.status)
+            async with http.post(
+                f"{base}/posts", headers=auth,
+                json={"text": "   ", "idempotency_key": "k0"},
+            ) as r:
+                check("an empty post is refused", r.status == 400, r.status)
+            async with http.post(
+                f"{base}/posts", headers=auth, json={"text": "hi"}
+            ) as r:
+                check("a post without a key is refused", r.status == 400, r.status)
+            async with http.post(
+                f"{base}/posts", headers=auth,
+                json={"text": "x" * (32 * 1024 + 1), "idempotency_key": "k0"},
+            ) as r:
+                check("an oversize post is refused", r.status == 413, r.status)
+            async with relay.pool.acquire() as conn:
+                check("refused posts store nothing",
+                      await conn.fetchval("SELECT count(*) FROM outbound_posts") == 0)
+
+            openai.reply = (
+                "The **deploy** is done." + present.SPLIT + "**Деплой** завершено."
+            )
+            before = len(channel.sent)
+            key = str(uuid.uuid4())
+            async with http.post(
+                f"{base}/posts", headers=auth,
+                json={"text": "The deploy is done.", "idempotency_key": key},
+            ) as r:
+                stored = await r.json()
+                check("post accepted", r.status == 201, r.status)
+                check("stored row comes back pending with an id",
+                      stored.get("state") == "pending"
+                      and uuid.UUID(stored["id"]) and stored.get("text")
+                      == "The deploy is done.", stored)
+
+            landed = await wait_for_post(stored["id"])
+            new = channel.sent[before:]
+            check("post reaches the channel", len(new) == 2,
+                  [m["content"][:30] for m in new])
+            check("post is under Ilona's name, shaped like an answer",
+                  new and new[0]["content"] == "**Ilona**\nThe **deploy** is done.",
+                  new[0]["content"] if new else None)
+            check("post is not a reply to anything",
+                  new and all(m["reference"] is None for m in new))
+            check("post has its ukrainian version",
+                  len(new) == 2 and new[1]["content"] == "**Деплой** завершено.")
+            check("row reads posted with the Discord message id",
+                  landed.get("state") == "posted"
+                  and new and landed.get("discord_message_id") == str(new[0]["id"])
+                  and landed.get("posted_at") and landed.get("error") is None,
+                  landed)
+
+            # The same key again, even with other text: the original row,
+            # and nothing more in the channel.
+            before = len(channel.sent)
+            async with http.post(
+                f"{base}/posts", headers=auth,
+                json={"text": "Something else entirely.", "idempotency_key": key},
+            ) as r:
+                again = await r.json()
+                check("a repeated key returns the original row",
+                      r.status == 200 and again.get("id") == stored["id"]
+                      and again.get("text") == "The deploy is done."
+                      and again.get("state") == "posted", again)
+            await relay._deliver_posts()
+            async with relay.pool.acquire() as conn:
+                check("a repeated key stores nothing",
+                      await conn.fetchval("SELECT count(*) FROM outbound_posts") == 1)
+            check("a repeated key posts nothing", len(channel.sent) == before)
+
+            # Twenty at once with one key is still one post.
+            before = len(channel.sent)
+            race_key = str(uuid.uuid4())
+
+            async def racer():
+                async with http.post(
+                    f"{base}/posts", headers=auth,
+                    json={"text": "Only once.", "idempotency_key": race_key},
+                ) as r:
+                    return r.status, (await r.json()).get("id")
+
+            results = await asyncio.gather(*[racer() for _ in range(20)])
+            raced = await wait_for_post(results[0][1])
+            check("a burst with one key creates one row",
+                  sorted(s for s, _ in results) == [200] * 19 + [201]
+                  and len({i for _, i in results}) == 1, results[:3])
+            check("a burst with one key posts once",
+                  raced.get("state") == "posted"
+                  and len(channel.sent) - before == 2, len(channel.sent) - before)
+
+            # A long post is split; the id on the row is the first piece.
+            openai.reply = None  # formatting returns nothing: the text goes raw
+            before = len(channel.sent)
+            async with http.post(
+                f"{base}/posts", headers=auth,
+                json={"text": "word " * 1500, "idempotency_key": str(uuid.uuid4())},
+            ) as r:
+                long_post = await r.json()
+            long_landed = await wait_for_post(long_post["id"])
+            pieces = channel.sent[before:]
+            check("a long post is split under the Discord limit",
+                  len(pieces) > 1 and all(len(m["content"]) <= 2000 for m in pieces),
+                  [len(m["content"]) for m in pieces])
+            check("a split post records its first message",
+                  long_landed.get("state") == "posted" and pieces
+                  and long_landed.get("discord_message_id") == str(pieces[0]["id"]))
+
+            # Discord refuses: the row says failed, and it is not tried again.
+            channel.fail = True
+            before = len(channel.sent)
+            async with http.post(
+                f"{base}/posts", headers=auth,
+                json={"text": "This one will not make it.",
+                      "idempotency_key": str(uuid.uuid4())},
+            ) as r:
+                doomed = await r.json()
+            failed_row = await wait_for_post(doomed["id"])
+            check("a refused post reads failed with a reason",
+                  failed_row.get("state") == "failed"
+                  and "Discord said no" in (failed_row.get("error") or "")
+                  and failed_row.get("discord_message_id") is None, failed_row)
+            channel.fail = False
+            await relay._deliver_posts()
+            await relay._deliver_posts()
+            check("a failed post is not retried", len(channel.sent) == before,
+                  len(channel.sent) - before)
+
+            # The bot died mid-delivery: failed, and not sent a second time.
+            orphan = uuid.uuid4()
+            async with relay.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO outbound_posts
+                           (id, from_system, idempotency_key, text, claimed_at)
+                    VALUES ($1, 'muse', $2, 'half sent', now() - interval '10 minutes')
+                    """,
+                    orphan, str(orphan),
+                )
+            await relay._deliver_posts()
+            async with http.get(f"{base}/posts/{orphan}", headers=auth) as r:
+                orphaned = await r.json()
+            check("an interrupted post is marked failed, not resent",
+                  orphaned.get("state") == "failed"
+                  and "interrupted" in (orphaned.get("error") or "")
+                  and len(channel.sent) == before, orphaned)
+
+            async with http.get(f"{base}/posts/{uuid.uuid4()}", headers=auth) as r:
+                check("an unknown post is 404", r.status == 404, r.status)
+            async with http.get(f"{base}/posts/nonsense", headers=auth) as r:
+                check("a malformed post id is 400", r.status == 400, r.status)
+            async with http.get(f"{base}/posts/{stored['id']}") as r:
+                check("reading a post needs a token", r.status == 401, r.status)
+
+            # None of it touched the question-and-answer table.
+            async with relay.pool.acquire() as conn:
+                check("posts leave the messages table alone",
+                      await conn.fetchval(
+                          "SELECT count(*) FROM messages") == messages_before_posts)
 
     finally:
         await relay.close()

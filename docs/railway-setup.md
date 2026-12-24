@@ -204,6 +204,32 @@ minutes, and Little One says in the channel after an hour that the
 question is still open. Nothing is lost either way, and her hourly
 catch-all picks up anything the email missed.
 
+## 9b. Posts that are not answers
+
+Ilona can also put a message in the channel that answers nothing. She
+hands the text to the relay, and Little One posts it in its channel under
+**Ilona**, in both languages, the same way an answer goes out. Nothing to
+set up: it uses the channel the relay already watches.
+
+To try it from your own machine:
+
+```
+curl -X POST https://<your-domain>.up.railway.app/posts \
+     -H "Authorization: Bearer <RELAY_MUSE_TOKEN>" \
+     -H "Content-Type: application/json" \
+     -d '{"text": "Hello from the relay.", "idempotency_key": "try-1"}'
+# {"id": "...", "state": "pending", ...}
+
+curl -H "Authorization: Bearer <RELAY_MUSE_TOKEN>" \
+     https://<your-domain>.up.railway.app/posts/<id>
+# "state": "posted", with the Discord message id
+```
+
+Sending the same `idempotency_key` again returns the first row and posts
+nothing, so use a new key for each new message. A post that Discord
+refuses reads `failed` with the reason and is not tried again. Details:
+`spec/outbound-post-spec.md`.
+
 ## 10. When something looks wrong
 
 - **Bot online but questions ignored.** The role is not mentionable, or
